@@ -1,0 +1,146 @@
+// Package rules 实现内置的局部硬约束（exdevai.toml 的 guards.rules）。
+//
+// 每条规则只扫描 `git ls-files` 已跟踪的普通文件（未跟踪与被忽略的目录天然跳过），未勾选时零开销。
+// 规则边界刻意保持简单清晰、不做语言级语义分析；确属例外的行用行内标记豁免（如 exdevai:allow-tmp）。
+package rules
+
+import (
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/guohub8080/exdevai/internal/gitutil"
+)
+
+// DefaultMaxFindings 是每条规则最多打印的命中数，避免大仓库刷屏。
+const DefaultMaxFindings = 50
+
+// Rule 描述一条内置局部硬约束。
+type Rule struct {
+	Name        string
+	Description string
+}
+
+// registry 是全部内置规则，顺序即 exdevai rules list 的输出顺序。
+var registry = []Rule{
+	{
+		Name:        "git-lf",
+		Description: "根 .gitattributes 必须存在且含非注释的 eol=lf 声明（防 CRLF 风暴）",
+	},
+	{
+		Name:        "no-tracked-bin",
+		Description: "禁止跟踪编译二进制：已跟踪文件头部命中 Mach-O / ELF / Windows PE 魔数即报",
+	},
+	{
+		Name:        "py-utf8",
+		Description: ".py 的内建 open(...) 必须显式 encoding=（二进制模式除外；行内 exdevai:allow-utf8 豁免）",
+	},
+	{
+		Name:        "no-tmp-hardcode",
+		Description: "代码与脚本不得硬编码 /tmp/ 或 /private/tmp/（排除 *_test.go、*.test.ts、tests/；行内 exdevai:allow-tmp 豁免）", // exdevai:allow-tmp
+	},
+	{
+		Name:        "rust-no-unwrap",
+		Description: ".rs 非测试代码不得 .unwrap()（排除 tests/、benches/、examples/ 与 #[cfg(test)] 之后；行内 exdevai:allow-unwrap 豁免）",
+	},
+}
+
+// All 按固定顺序返回全部内置规则的副本。
+func All() []Rule { return append([]Rule(nil), registry...) }
+
+// Names 按固定顺序返回全部内置规则名。
+func Names() []string {
+	names := make([]string, len(registry))
+	for i, r := range registry {
+		names[i] = r.Name
+	}
+	return names
+}
+
+// Lookup 按名称查找内置规则。
+func Lookup(name string) (Rule, bool) {
+	for _, r := range registry {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return Rule{}, false
+}
+
+// Valid 报告 name 是否是内置规则名。
+func Valid(name string) bool {
+	_, ok := Lookup(name)
+	return ok
+}
+
+// List 把全部内置规则按 name | description 表格写入 out。
+func List(out io.Writer) {
+	fmt.Fprintln(out, "| name | description |")
+	fmt.Fprintln(out, "|---|---|")
+	for _, r := range registry {
+		fmt.Fprintf(out, "| %s | %s |\n", r.Name, r.Description)
+	}
+}
+
+// Finding 是一处规则命中；Line 为 0 表示文件级命中（无具体行号）。
+type Finding struct {
+	File    string // 仓库根相对的 POSIX 路径
+	Line    int
+	Message string
+}
+
+// Location 返回 `file:line` 形式的定位；文件级命中只含路径。
+func (f Finding) Location() string {
+	if f.Line <= 0 {
+		return f.File
+	}
+	return fmt.Sprintf("%s:%d", f.File, f.Line)
+}
+
+// Options 是 Run 的入参。
+type Options struct {
+	Root        string
+	Out         io.Writer
+	MaxFindings int // 每条规则最多打印的命中数；<= 0 时取 DefaultMaxFindings
+}
+
+// Run 依次执行 enabled 中的规则并打印明细，返回是否全部通过。
+// 规则名应在配置加载阶段校验；遇到未知名按配置错误返回 error。
+func Run(o Options, enabled []string) (bool, error) {
+	if len(enabled) == 0 {
+		return true, nil
+	}
+	files, err := gitutil.TrackedRegularFiles(o.Root)
+	if err != nil {
+		return false, fmt.Errorf("读取已跟踪文件失败: %w", err)
+	}
+	max := o.MaxFindings
+	if max <= 0 {
+		max = DefaultMaxFindings
+	}
+	passed := true
+	for _, name := range enabled {
+		rule, ok := Lookup(name)
+		if !ok {
+			return false, fmt.Errorf("未知规则名 %q（合法规则见 exdevai rules list）", name)
+		}
+		findings, err := check(rule.Name, o.Root, files)
+		if err != nil {
+			return false, fmt.Errorf("规则 %s 执行失败: %w", name, err)
+		}
+		if len(findings) == 0 {
+			continue
+		}
+		passed = false
+		for _, f := range findings[:min(len(findings), max)] {
+			fmt.Fprintf(o.Out, "[FAIL] %s: %s: %s\n", name, f.Location(), f.Message)
+		}
+		if len(findings) > max {
+			fmt.Fprintf(o.Out, "[FAIL] %s: 共 %d 处命中，以上仅显示前 %d 处\n", name, len(findings), max)
+		}
+	}
+	if passed {
+		fmt.Fprintf(o.Out, "[INFO] 已启用 %d 条内置规则并全部通过: %s\n", len(enabled), strings.Join(enabled, ", "))
+	}
+	return passed, nil
+}

@@ -1,0 +1,243 @@
+package verify
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/guohub8080/exdevai/internal/config"
+	"github.com/guohub8080/exdevai/internal/gitutil/gitutiltest"
+)
+
+// captureProcess 在 fn 执行期间把进程级 stdout / stderr 换成管道，用以验证步骤子进程确实直接继承了它们。
+func captureProcess(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedOut, savedErr := os.Stdout, os.Stderr
+	var wg sync.WaitGroup
+	var outBuf, errBuf bytes.Buffer
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = io.Copy(&outBuf, outR) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(&errBuf, errR) }()
+	os.Stdout, os.Stderr = outW, errW
+	func() {
+		defer func() {
+			os.Stdout, os.Stderr = savedOut, savedErr
+			_ = outW.Close()
+			_ = errW.Close()
+		}()
+		fn()
+	}()
+	wg.Wait()
+	return outBuf.String(), errBuf.String()
+}
+
+func mustConfig(t *testing.T, src string) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(src))
+	if err != nil {
+		t.Fatalf("解析测试配置失败: %v", err)
+	}
+	return cfg
+}
+
+func TestUndefinedTargetListsAvailable(t *testing.T) {
+	cfg := mustConfig(t, "[verify.go]\nsteps = [ { cmd = \"true\" } ]\n[verify.docs]\nsteps = []\n")
+	var out, errBuf bytes.Buffer
+	code, err := Run(t.TempDir(), cfg, "nope", &out, &errBuf)
+	if err == nil || code != 2 {
+		t.Fatalf("未定义 target 应返回 (2, err)，实际 (%d, %v)", code, err)
+	}
+	if !strings.Contains(out.String(), "[INFO] 可用 targets: go, docs\n") {
+		t.Errorf("应列出可用 targets: %q", out.String())
+	}
+	var none bytes.Buffer
+	if _, err := Run(t.TempDir(), &config.Config{}, "x", &none, &none); err == nil || !strings.Contains(none.String(), "可用 targets: （无）") {
+		t.Errorf("无任何 target 时也应提示: %q, %v", none.String(), err)
+	}
+}
+
+func TestEnvStampAndSteps(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	head := repo.Commit(t, "init", "a.txt")
+	repo.Write(t, "sub/inner.txt", "x\n")
+	cfg := mustConfig(t, `
+[verify.all]
+steps = [
+  { cmd = "echo out-one; echo err-one 1>&2" },
+  { cmd = "pwd", dir = "sub" },
+  { cmd = "pwd", dir = "" },
+]
+`)
+	var out, errBuf bytes.Buffer
+	var procOut, procErr string
+	var code int
+	var err error
+	procOut, procErr = captureProcess(t, func() { code, err = Run(repo.Root, cfg, "all", &out, &errBuf) })
+	if err != nil || code != 0 {
+		t.Fatalf("Run = (%d, %v)", code, err)
+	}
+	re := regexp.MustCompile(`(?m)^\[env\] os=` + regexp.QuoteMeta(runtime.GOOS+"/"+runtime.GOARCH) + ` git=` + regexp.QuoteMeta(head) + `$`)
+	if !re.MatchString(out.String()) {
+		t.Errorf("首行应为环境印章，实际:\n%s", out.String())
+	}
+	if lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n"); len(lines) < 3 || !strings.HasPrefix(lines[0], "[env] os=") ||
+		!strings.Contains(lines[1], "==> [1. echo out-one; echo err-one 1>&2]") {
+		t.Errorf("印章应为首行且步骤行格式正确:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "==> [1] OK (") || !strings.Contains(out.String(), "==> [3] OK (") || errBuf.String() != "" {
+		t.Errorf("成功步骤应有 OK 行且 stderr 为空: out=%q err=%q", out.String(), errBuf.String())
+	}
+	// 步骤子进程直接继承进程级 stdout / stderr，顺序执行
+	if procOut != "out-one\n"+repo.Abs("sub")+"\n"+repo.Root+"\n" {
+		t.Errorf("子进程 stdout 不符: %q", procOut)
+	}
+	if procErr != "err-one\n" {
+		t.Errorf("子进程 stderr 不符: %q", procErr)
+	}
+}
+
+func TestStepFailureStopsAndPropagatesCode(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	cfg := mustConfig(t, `
+[verify.gate]
+steps = [
+  { cmd = "echo before" },
+  { cmd = "echo failing 1>&2; exit 3" },
+  { cmd = "echo never" },
+]
+`)
+	var out, errBuf bytes.Buffer
+	var code int
+	var err error
+	procOut, procErr := captureProcess(t, func() { code, err = Run(repo.Root, cfg, "gate", &out, &errBuf) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 3 {
+		t.Fatalf("应原样返回步骤退出码 3，实际 %d", code)
+	}
+	if procOut != "before\n" || procErr != "failing\n" {
+		t.Errorf("失败步骤前的输出应透传、之后的步骤不应执行: out=%q err=%q", procOut, procErr)
+	}
+	re := regexp.MustCompile(`(?m)^==> \[2\] rc=3 FAILED \([0-9]+(ms|s)\)$`)
+	if !re.MatchString(errBuf.String()) {
+		t.Errorf("stderr 应含真实退出码的 FAILED 行，实际: %q", errBuf.String())
+	}
+	if strings.Contains(out.String(), "never") || strings.Contains(out.String(), "[3.") {
+		t.Errorf("失败后不应继续执行后续步骤:\n%s", out.String())
+	}
+
+	// 退出码 1 与 2 同样原样透传
+	for _, n := range []string{"1", "2", "127", "255"} {
+		cfg := mustConfig(t, "[verify.x]\nsteps = [ { cmd = \"exit "+n+"\" } ]\n")
+		var o, e bytes.Buffer
+		code, err := Run(repo.Root, cfg, "x", &o, &e)
+		if err != nil || strconv.Itoa(code) != n {
+			t.Errorf("exit %s 应透传为 %s，实际 (%d, %v)", n, n, code, err)
+		}
+	}
+	// 命令不存在：shell 返回 127，同样如实透传
+	cfg127 := mustConfig(t, "[verify.x]\nsteps = [ { cmd = \"definitely-not-a-command-xyz\" } ]\n")
+	var o, e bytes.Buffer
+	if code, _ := Run(repo.Root, cfg127, "x", &o, &e); code != 127 {
+		t.Errorf("命令不存在应透传 127，实际 %d", code)
+	}
+}
+
+func TestStepDirMissingIsUsageError(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	cfg := mustConfig(t, "[verify.x]\nsteps = [ { cmd = \"echo hi\", dir = \"nope\" } ]\n")
+	var out, errBuf bytes.Buffer
+	code, err := Run(repo.Root, cfg, "x", &out, &errBuf)
+	if err == nil || code != 2 {
+		t.Fatalf("工作目录不存在应为用法/环境错误 (2, err)，实际 (%d, %v)", code, err)
+	}
+	if strings.Contains(out.String(), "echo hi") && strings.Contains(out.String(), "OK") {
+		t.Errorf("目录不存在时步骤不应执行: %q", out.String())
+	}
+	// 指向文件同样报错
+	cfg = mustConfig(t, "[verify.x]\nsteps = [ { cmd = \"echo hi\", dir = \"a.txt\" } ]\n")
+	if _, err := Run(repo.Root, cfg, "x", &out, &errBuf); err == nil {
+		t.Error("dir 指向文件时应报错")
+	}
+}
+
+func TestEmptyStepsAndStampWithoutHead(t *testing.T) {
+	repo := gitutiltest.NewRepo(t) // 尚无提交
+	cfg := mustConfig(t, "[verify.x]\nsteps = []\n")
+	var out, errBuf bytes.Buffer
+	code, err := Run(repo.Root, cfg, "x", &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("空 steps 应通过: (%d, %v)", code, err)
+	}
+	if !strings.HasPrefix(out.String(), "[env] os=") || !strings.Contains(out.String(), " git=none\n") {
+		t.Errorf("空仓库印章应为 git=none: %q", out.String())
+	}
+	if _, err := Run(t.TempDir(), cfg, "x", &out, &errBuf); err == nil {
+		t.Error("非 Git 目录应报环境错误")
+	}
+}
+
+func TestFormatDuration(t *testing.T) {
+	cases := map[time.Duration]string{
+		350 * time.Millisecond:  "350ms",
+		999 * time.Millisecond:  "999ms",
+		1500 * time.Millisecond: "1s",
+		3 * time.Second:         "3s",
+		62 * time.Second:        "1m2s",
+		0:                       "0s",
+	}
+	for d, want := range cases {
+		if got := formatDuration(d); got != want {
+			t.Errorf("formatDuration(%v) = %q, 期望 %q", d, got, want)
+		}
+	}
+}
+
+func TestSplitWindowsArgs(t *testing.T) {
+	got := splitWindowsArgs(`go test -count=1 "./cmd/exdevai"  `)
+	want := []string{"go", "test", "-count=1", "./cmd/exdevai"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("splitWindowsArgs = %q, 期望 %q", got, want)
+	}
+	if got := splitWindowsArgs(`  `); len(got) != 0 {
+		t.Errorf("空白输入应为空: %q", got)
+	}
+	if got := splitWindowsArgs(`echo "a b"`); strings.Join(got, "|") != "echo|a b" {
+		t.Errorf("双引号参数 = %q", got)
+	}
+}
+
+func TestStepDirRelativeToRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := stepDir(root, "d"); err != nil || got != filepath.Join(root, "d") {
+		t.Errorf("相对 dir = (%q, %v)", got, err)
+	}
+	if got, _ := stepDir(root, ""); got != root {
+		t.Errorf("空 dir 应为仓库根: %q", got)
+	}
+}

@@ -7,8 +7,8 @@ Planner 只写 `ORDER`、维护 `AGENTS.md` / `spec/`；Worker 只在 `writable_
 `DRAFT → OPEN → IN_PROGRESS → PARTIAL_VERIFIED / READY_FOR_REVIEW / BLOCKED → CLOSED`
 
 - **发单（`OPEN`）**：由 Planner / 人类提交 `handoffs/active/<id>.md`。
-- **交卷 / 阻塞 / 部分验证**：由 Worker 在收尾提交中一并提交工单与白名单改动。
-- **结单归档（`CLOSED` → `archive/`）**：由 Planner / 人类验收后提交，活跃区清零。
+- **交卷 / 阻塞 / 部分验证**：推荐两步提交——Worker 先提交代码拿到真实 SHA 并在其上实跑门禁，再以仅含工单文件的收尾提交回填 `RECEIPT` 与新状态（避免 SHA 无法写入自身提交的矛盾）。
+- **结单归档（`CLOSED` → `archive/`）**：由 Planner / 人类验收后提交（可用 `exdevai handoff close <id>`），活跃区清零。
 
 ## 两条铁律
 

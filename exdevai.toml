@@ -10,6 +10,7 @@ sub_max_bytes = 8192
 require_dev_temp_ignore = true
 block_ai_push = true
 block_tmp_paths = true
+rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]
 
 [verify.go]
 steps = [

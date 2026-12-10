@@ -1,0 +1,503 @@
+// Command exdevai 是跨平台多 AI 工程协作与治理 CLI：把协作规则编译成退出码级的机械硬约束。
+//
+// 退出码：0 通过或放行；1 违规 / 越界 / 门禁失败 / Git Hook 拦截；2 用法、配置或环境错误
+// （hook agent-guard 的拦截固定为 2，供 Agent 回读 stderr）。
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/guohub8080/exdevai/internal/config"
+	"github.com/guohub8080/exdevai/internal/gitutil"
+	"github.com/guohub8080/exdevai/internal/governance"
+	"github.com/guohub8080/exdevai/internal/handoff"
+	"github.com/guohub8080/exdevai/internal/hooks"
+	"github.com/guohub8080/exdevai/internal/templates"
+	"github.com/guohub8080/exdevai/internal/verify"
+)
+
+// Version 是当前二进制的版本号。
+const Version = "0.2.0"
+
+const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
+
+用法:
+  exdevai [--root <dir>] <子命令> [参数]
+
+子命令:
+  init [--hooks] [--activate-hooks] [--force]
+        在仓库根幂等初始化治理脚手架（exdevai.toml / handoffs / .gitattributes / Git Hooks）
+  check [--no-strict-size]
+        执行 5 项机械治理检查（工单格式、验收矩阵、写锁不相交、AGENTS.md 上限、dev_temp 守卫）；
+        勾选 guards.rules 后追加第 6 项内置局部硬约束
+  scope [ticket-path] [--commits sha1,sha2]
+        校验改动集合（base..HEAD ∪ 工作区）是否全部落在工单 writable_paths 内
+  verify <target>
+        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码
+  handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] | close <id-or-path>
+        工单状态机：列表 / 签发 / 归档
+  hook pre-commit | pre-push | agent-guard
+        硬拦截钩子：暂存区写锁 / 禁止 AI git push / Agent PreToolUse 守卫
+  knowledgebase index | search | show | add | inbox
+        柔性个人填坑库：目录 / 检索 / 阅读 / 投递提案 / 收件箱审阅（默认 ~/.exdevai/knowledgebase）
+  rules list
+        表格打印全部内置局部硬约束（在 exdevai.toml 的 [guards] 用 rules = [...] 按需勾选）
+  skill print | install [--dir <path>] [--force]
+        内置官方 Skill：原样输出到 stdout / 安装到 ~/.agents/skills/exdevai
+  version
+        打印版本信息
+
+选项:
+  --root <dir>    显式指定仓库根（默认沿当前目录向上查找最近的 .git）
+  -h, --help      打印本帮助；exdevai <子命令> -h 查看子命令用法
+
+退出码:
+  0 通过或放行    1 违规 / 越界 / 门禁失败 / Git Hook 拦截
+  2 用法、配置或环境错误（hook agent-guard 的拦截固定为 2，原因见 stderr）
+
+环境变量:
+  EXDEVAI_TICKET=<id 或路径>   写锁指向的工单（存在多张 IN_PROGRESS 工单时必须指定）
+  EXDEVAI_ALLOW_PUSH=1         人类放行 git push（pre-push 与 agent-guard 共用）
+  EXDEVAI_KNOWLEDGEBASE_DIR=<dir>
+                               个人填坑库根目录（默认 ~/.exdevai/knowledgebase）
+`
+
+var commandUsage = map[string]string{
+	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--force]",
+	"check":   "用法: exdevai check [--no-strict-size]",
+	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
+	"verify":  "用法: exdevai verify <target>（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
+	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] | close <id-or-path>",
+	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
+	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] | search <keyword...> | show [--inbox] <id...> | " +
+		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>>",
+	"rules": "用法: exdevai rules list",
+	"skill": "用法: exdevai skill print | install [--dir <path>] [--force]",
+}
+
+// repoFree 是不依赖 Git 仓库根的子命令：knowledgebase 是个人目录、rules list 是静态清单、
+// skill 是内置文件，三者都能在任意目录下运行。
+var repoFree = map[string]bool{"knowledgebase": true, "rules": true, "skill": true}
+
+func main() {
+	var stdin io.Reader = os.Stdin
+	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		stdin = strings.NewReader("") // 终端下直接运行：没有管道输入，立即按空输入报错而不是挂起
+	}
+	os.Exit(run(os.Args[1:], stdin, os.Stdout, os.Stderr))
+}
+
+type cli struct {
+	root      string
+	stdin     io.Reader
+	stdout    io.Writer
+	stderr    io.Writer
+	envTicket string // EXDEVAI_TICKET
+	allowPush string // EXDEVAI_ALLOW_PUSH
+}
+
+// run 解析参数、分派子命令并映射退出码；返回值即进程退出码。
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	root, args, err := extractRoot(args)
+	if err != nil {
+		return usageError(stderr, err)
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "[ERROR] 缺少子命令")
+		fmt.Fprint(stderr, usageText)
+		return 2
+	}
+	switch args[0] {
+	case "-v", "--version", "version":
+		fmt.Fprintf(stdout, "exdevai %s %s/%s\n", Version, runtime.GOOS, runtime.GOARCH)
+		return 0
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, usageText)
+		return 0
+	}
+	command, rest := args[0], args[1:]
+	usage, known := commandUsage[command]
+	if !known {
+		return usageError(stderr, fmt.Errorf("未知子命令 %q", command))
+	}
+	if wantsHelp(rest) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	}
+	if root == "" {
+		located, locateErr := locateRoot(command)
+		if locateErr != nil {
+			if !repoFree[command] {
+				return usageError(stderr, locateErr)
+			}
+		} else {
+			root = located
+		}
+	}
+	c := &cli{
+		root:      root,
+		stdin:     stdin,
+		stdout:    stdout,
+		stderr:    stderr,
+		envTicket: strings.TrimSpace(os.Getenv("EXDEVAI_TICKET")),
+		allowPush: strings.TrimSpace(os.Getenv("EXDEVAI_ALLOW_PUSH")),
+	}
+	switch command {
+	case "init":
+		return c.cmdInit(rest)
+	case "check":
+		return c.cmdCheck(rest)
+	case "scope":
+		return c.cmdScope(rest)
+	case "verify":
+		return c.cmdVerify(rest)
+	case "handoff":
+		return c.cmdHandoff(rest)
+	case "knowledgebase":
+		return c.cmdKnowledgebase(rest)
+	case "rules":
+		return c.cmdRules(rest)
+	case "skill":
+		return c.cmdSkill(rest)
+	default: // hook
+		return c.cmdHook(rest)
+	}
+}
+
+// usageError 打印 [ERROR] 与帮助提示，返回退出码 2。
+func usageError(stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "[ERROR] %v\n", err)
+	fmt.Fprintln(stderr, "运行 exdevai --help 查看用法")
+	return 2
+}
+
+// cliError 打印 [ERROR] 并返回退出码 2。
+func cliError(stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "[ERROR] %v\n", err)
+	return 2
+}
+
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRoot 从任意位置取出全局参数 --root（支持 --root <dir> 与 --root=<dir>），返回其余参数。
+func extractRoot(args []string) (root string, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		var value string
+		switch {
+		case a == "--root" || a == "-root":
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--root 需要一个目录参数")
+			}
+			i++
+			value = args[i]
+		case strings.HasPrefix(a, "--root="):
+			value = strings.TrimPrefix(a, "--root=")
+		case strings.HasPrefix(a, "-root="):
+			value = strings.TrimPrefix(a, "-root=")
+		default:
+			rest = append(rest, a)
+			continue
+		}
+		if strings.TrimSpace(value) == "" {
+			return "", nil, errors.New("--root 需要一个目录参数")
+		}
+		abs, err := filepath.Abs(value)
+		if err != nil {
+			return "", nil, err
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return "", nil, fmt.Errorf("--root 指定的目录不存在: %s", value)
+		}
+		root = abs
+	}
+	return root, rest, nil
+}
+
+// locateRoot 沿当前目录向上查找仓库根。hook 在非 Git 目录下退化为仅命令守卫（root 取当前目录）。
+func locateRoot(command string) (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	root, found, err := gitutil.FindRoot(cwd)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		if command == "hook" {
+			return cwd, nil
+		}
+		return "", errors.New("当前目录不在 Git 仓库内（未找到 .git）；请在仓库内运行或用 --root <dir> 指定仓库根")
+	}
+	return root, nil
+}
+
+func (c *cli) loadConfig() (*config.Config, error) {
+	return config.Load(c.root)
+}
+
+func (c *cli) governanceOptions(cfg *config.Config) governance.Options {
+	return governance.Options{
+		Root: c.root, Cfg: cfg, Out: c.stdout, ErrW: c.stderr, EnvTicket: c.envTicket,
+	}
+}
+
+// ---- 参数解析：选项允许出现在位置参数之后 ----
+
+type option struct {
+	name    string
+	boolean bool
+}
+
+// parseOptions 拆分位置参数与选项；取值选项支持 --name value 与 --name=value，usage 用于报错提示。
+func parseOptions(usage string, args []string, options []option) (map[string]string, []string, error) {
+	specs := make(map[string]bool, len(options))
+	for _, o := range options {
+		specs[o.name] = o.boolean
+	}
+	values := map[string]string{}
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" { // 之后全部按位置参数处理
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			positional = append(positional, a)
+			continue
+		}
+		name, inline, hasInline := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		isBool, ok := specs[name]
+		if !ok {
+			return nil, nil, fmt.Errorf("未知选项 %s（%s）", a, usage)
+		}
+		if isBool {
+			if hasInline {
+				return nil, nil, fmt.Errorf("选项 --%s 不接受值（%s）", name, usage)
+			}
+			values[name] = "true"
+			continue
+		}
+		value := inline
+		if !hasInline {
+			if i+1 >= len(args) {
+				return nil, nil, fmt.Errorf("选项 --%s 需要一个值（%s）", name, usage)
+			}
+			i++
+			value = args[i]
+		}
+		if strings.TrimSpace(value) == "" {
+			return nil, nil, fmt.Errorf("选项 --%s 需要一个非空值（%s）", name, usage)
+		}
+		values[name] = value
+	}
+	return values, positional, nil
+}
+
+func flagOn(values map[string]string, name string) bool { return values[name] == "true" }
+
+// boolCode 把通过/不通过映射为退出码 0 / 1。
+func boolCode(ok bool) int {
+	if ok {
+		return 0
+	}
+	return 1
+}
+
+// ---- 子命令 ----
+
+func (c *cli) cmdInit(args []string) int {
+	values, positional, err := parseOptions(commandUsage["init"], args, []option{
+		{name: "hooks", boolean: true}, {name: "activate-hooks", boolean: true}, {name: "force", boolean: true},
+	})
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	if len(positional) > 0 {
+		return cliError(c.stderr, fmt.Errorf("init 不接受位置参数 %q（%s）", positional[0], commandUsage["init"]))
+	}
+	opt := templates.InitOptions{
+		Hooks:         flagOn(values, "hooks") || flagOn(values, "activate-hooks"),
+		ActivateHooks: flagOn(values, "activate-hooks"),
+		Force:         flagOn(values, "force"),
+	}
+	if err := templates.Init(c.root, opt, c.stdout); err != nil {
+		return cliError(c.stderr, err)
+	}
+	return 0
+}
+
+func (c *cli) cmdCheck(args []string) int {
+	values, positional, err := parseOptions(commandUsage["check"], args, []option{{name: "no-strict-size", boolean: true}})
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	if len(positional) > 0 {
+		return cliError(c.stderr, fmt.Errorf("check 不接受位置参数 %q（%s）", positional[0], commandUsage["check"]))
+	}
+	cfg, err := c.loadConfig()
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	opts := c.governanceOptions(cfg)
+	opts.NoStrictSize = flagOn(values, "no-strict-size")
+	ok, err := governance.Check(opts)
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	return boolCode(ok)
+}
+
+func (c *cli) cmdScope(args []string) int {
+	values, positional, err := parseOptions(commandUsage["scope"], args, []option{{name: "commits"}})
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	if len(positional) > 1 {
+		return cliError(c.stderr, fmt.Errorf("scope 至多接受一个工单路径，收到 %d 个（%s）", len(positional), commandUsage["scope"]))
+	}
+	cfg, err := c.loadConfig()
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	opts := c.governanceOptions(cfg)
+	opts.Commits = handoff.SplitList(values["commits"])
+	if len(positional) == 1 {
+		opts.Ticket = positional[0]
+	}
+	ok, err := governance.Scope(opts)
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	return boolCode(ok)
+}
+
+func (c *cli) cmdVerify(args []string) int {
+	_, positional, err := parseOptions(commandUsage["verify"], args, nil)
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	if len(positional) != 1 {
+		return cliError(c.stderr, errors.New(commandUsage["verify"]))
+	}
+	cfg, err := c.loadConfig()
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	code, err := verify.Run(c.root, cfg, positional[0], c.stdout, c.stderr)
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	return code
+}
+
+func (c *cli) cmdHandoff(args []string) int {
+	if len(args) == 0 {
+		return cliError(c.stderr, errors.New(commandUsage["handoff"]))
+	}
+	sub, rest := args[0], args[1:]
+	var err error
+	switch sub {
+	case "status":
+		if _, positional, perr := parseOptions(commandUsage["handoff"], rest, nil); perr != nil {
+			return cliError(c.stderr, perr)
+		} else if len(positional) > 0 {
+			return cliError(c.stderr, fmt.Errorf("handoff status 不接受参数 %q（%s）", positional[0], commandUsage["handoff"]))
+		}
+		err = handoff.Status(c.root, c.stdout)
+	case "new":
+		usage := "用法: exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "owner"}, {name: "platforms"}, {name: "write"}})
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		if len(positional) != 1 {
+			return cliError(c.stderr, errors.New(usage))
+		}
+		err = handoff.New(c.root, handoff.NewOptions{
+			ID:        positional[0],
+			Owner:     values["owner"],
+			Platforms: handoff.SplitList(values["platforms"]),
+			Write:     handoff.SplitList(values["write"]),
+		}, c.stdout)
+	case "close":
+		usage := "用法: exdevai handoff close <id-or-path>"
+		_, positional, perr := parseOptions(usage, rest, nil)
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		if len(positional) != 1 {
+			return cliError(c.stderr, errors.New(usage))
+		}
+		err = handoff.Close(c.root, positional[0], c.stdout)
+	default:
+		return cliError(c.stderr, fmt.Errorf("未知 handoff 子命令 %q（%s）", sub, commandUsage["handoff"]))
+	}
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	return 0
+}
+
+func (c *cli) cmdHook(args []string) int {
+	if len(args) == 0 {
+		return cliError(c.stderr, errors.New(commandUsage["hook"]))
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "pre-commit", "pre-push", "agent-guard":
+	default:
+		return cliError(c.stderr, fmt.Errorf("未知 hook 类型 %q（%s）", sub, commandUsage["hook"]))
+	}
+	// Git 会向 pre-commit / pre-push 传入位置参数：一律忽略；agent-guard 只读 stdin
+	if len(rest) > 0 && sub == "agent-guard" {
+		return cliError(c.stderr, fmt.Errorf("hook agent-guard 不接受参数 %q（%s）", rest[0], commandUsage["hook"]))
+	}
+	cfg, err := c.loadConfig()
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	repo, err := gitutil.IsRepo(c.root)
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	opts := hooks.Options{
+		Root: c.root, Repo: repo, Cfg: cfg, In: c.stdin, Out: c.stdout, ErrW: c.stderr,
+		EnvTicket: c.envTicket, AllowPush: c.allowPush,
+	}
+	var blocked bool
+	switch sub {
+	case "pre-commit":
+		blocked, err = hooks.PreCommit(opts)
+	case "pre-push":
+		blocked, err = hooks.PrePush(opts)
+	default:
+		blocked, err = hooks.AgentGuard(opts)
+	}
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	if !blocked {
+		return 0
+	}
+	if sub == "agent-guard" {
+		return 2 // 对齐 Claude Code / Antigravity PreToolUse：exit 2 拦截并把 stderr 反馈给模型
+	}
+	return 1
+}

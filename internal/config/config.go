@@ -1,0 +1,784 @@
+// Package config 提供 exdevai.toml 的零依赖 TOML 子集解析器与默认值模型。
+//
+// 支持的干净子集：整行/行内注释、空行、单段节头 [section] 与两段节头 [verify.<target>]、
+// 整数/布尔/字符串标量、字符串数组、以及供 steps 使用的内联表数组（均可跨多行、允许尾逗号）。
+// 重复键、重复节头、未闭合引号/括号、未知节/键与类型不符一律返回带行号的明确错误。
+// 文件缺失时全部字段取内置默认值，使 exdevai 在未配置的仓库也能开箱运行。
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/guohub8080/exdevai/internal/rules"
+)
+
+// FileName 是配置文件在仓库根下的固定文件名。
+const FileName = "exdevai.toml"
+
+// Agents 收敛 AGENTS.md 尺寸上限与遍历时跳过的目录名。
+type Agents struct {
+	RootMaxLines int      // 根 AGENTS.md 行数上限
+	RootMaxBytes int      // 根 AGENTS.md LF 规范化字节上限
+	SubMaxLines  int      // 子目录 AGENTS.md 行数上限
+	SubMaxBytes  int      // 子目录 AGENTS.md LF 规范化字节上限
+	SkipDirs     []string // 遍历子目录时跳过的目录名
+}
+
+// Skip 报告名为 name 的目录是否在跳过名单内。
+func (a Agents) Skip(name string) bool {
+	for _, d := range a.SkipDirs {
+		if d == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Guards 是硬拦截开关。
+type Guards struct {
+	RequireDevTempIgnore bool     // 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
+	BlockAIPush          bool     // hook pre-push / agent-guard 拦截 git push
+	BlockTmpPaths        bool     // hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入 exdevai:allow-tmp
+	Rules                []string // 已启用的内置局部硬约束（check 的第 6 项）；缺省为空 = 不启用、零开销
+}
+
+// Step 是一条门禁命令。
+type Step struct {
+	Cmd string // 命令行；dir 为空时在仓库根执行，相对路径基于仓库根
+	Dir string
+}
+
+// VerifyTarget 是一个具名门禁目标。
+type VerifyTarget struct {
+	Name  string
+	Steps []Step
+}
+
+// Config 是 exdevai.toml 的完整模型。
+type Config struct {
+	Agents  Agents
+	Guards  Guards
+	Targets []VerifyTarget // 保持文件中的定义顺序
+}
+
+// Default 返回内置默认值。
+func Default() Config {
+	return Config{
+		Agents: Agents{
+			RootMaxLines: 180,
+			RootMaxBytes: 16384,
+			SubMaxLines:  100,
+			SubMaxBytes:  8192,
+			SkipDirs: []string{
+				"node_modules", "dev_temp", "target", "dist", "dist-playground",
+				".git", "__pycache__", ".venv", "vendor",
+			},
+		},
+		Guards: Guards{
+			RequireDevTempIgnore: true,
+			BlockAIPush:          true,
+			BlockTmpPaths:        true,
+		},
+	}
+}
+
+// Target 按名称查找门禁目标。
+func (c *Config) Target(name string) (VerifyTarget, bool) {
+	for _, t := range c.Targets {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return VerifyTarget{}, false
+}
+
+// TargetNames 按定义顺序返回全部目标名。
+func (c *Config) TargetNames() []string {
+	names := make([]string, 0, len(c.Targets))
+	for _, t := range c.Targets {
+		names = append(names, t.Name)
+	}
+	return names
+}
+
+// Load 读取仓库根下的 exdevai.toml；文件不存在时返回默认值，语法或语义错误返回带文件名的错误。
+func Load(root string) (*Config, error) {
+	path := filepath.Join(root, FileName)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		cfg := Default()
+		return &cfg, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s: %w", FileName, err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", FileName, err)
+	}
+	return cfg, nil
+}
+
+// Parse 解析 exdevai.toml 内容；未出现的键保持默认值。
+func Parse(data []byte) (*Config, error) {
+	if !utf8.Valid(data) {
+		return nil, errors.New("不是合法的 UTF-8 文本")
+	}
+	src := string(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	toks, err := lex(src)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := parseTokens(toks)
+	if err != nil {
+		return nil, err
+	}
+	return doc.build()
+}
+
+// ---- 词法 ----
+
+type kind uint8
+
+const (
+	tEOF kind = iota
+	tNewline
+	tIdent
+	tString
+	tInt
+	tBool
+	tLBracket // [
+	tRBracket // ]
+	tLBrace   // {
+	tRBrace   // }
+	tEqual    // =
+	tComma    // ,
+	tDot      // .
+)
+
+type token struct {
+	kind kind
+	text string
+	line int
+}
+
+var (
+	intRe   = regexp.MustCompile(`^[+-]?[0-9]+$`)
+	identRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
+
+var punctKind = map[byte]kind{'[': tLBracket, ']': tRBracket, '{': tLBrace, '}': tRBrace, '=': tEqual, ',': tComma, '.': tDot}
+
+type lexer struct {
+	src  string
+	pos  int
+	line int
+	toks []token
+}
+
+func lex(src string) ([]token, error) {
+	l := &lexer{src: src, line: 1}
+	return l.run()
+}
+
+func (l *lexer) emit(k kind, text string) {
+	l.toks = append(l.toks, token{kind: k, text: text, line: l.line})
+}
+
+func (l *lexer) run() ([]token, error) {
+	for l.pos < len(l.src) {
+		c := l.src[l.pos]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r':
+			l.pos++
+		case c == '\n':
+			l.emit(tNewline, "\n")
+			l.pos++
+			l.line++
+		case c == '#':
+			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
+				l.pos++
+			}
+		case punctKind[c] != 0:
+			l.emit(punctKind[c], string(c))
+			l.pos++
+		case c == '"' || c == '\'':
+			s, err := l.lexString()
+			if err != nil {
+				return nil, err
+			}
+			l.emit(tString, s)
+		default:
+			if err := l.lexBare(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	l.emit(tEOF, "")
+	return l.toks, nil
+}
+
+func isBareDelim(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', '#', '"', '\'':
+		return true
+	}
+	return punctKind[c] != 0
+}
+
+// lexBare 读取一个裸词并归类为整数、布尔或标识符。
+func (l *lexer) lexBare() error {
+	start, line := l.pos, l.line
+	for l.pos < len(l.src) && !isBareDelim(l.src[l.pos]) {
+		l.pos++
+	}
+	w := l.src[start:l.pos]
+	switch {
+	case intRe.MatchString(w):
+		l.emit(tInt, w)
+	case w == "true" || w == "false":
+		l.emit(tBool, w)
+	case identRe.MatchString(w):
+		l.emit(tIdent, w)
+	default:
+		return fmt.Errorf("第 %d 行: 非法的裸值 %q（字符串请加引号）", line, w)
+	}
+	return nil
+}
+
+// lexString 读取双引号（支持转义）或单引号（字面量）字符串；换行或文件结尾视为未闭合。
+func (l *lexer) lexString() (string, error) {
+	q, line := l.src[l.pos], l.line
+	l.pos++
+	if q == '\'' {
+		j := strings.IndexByte(l.src[l.pos:], '\'')
+		if j < 0 || strings.Contains(l.src[l.pos:l.pos+j], "\n") {
+			return "", fmt.Errorf("第 %d 行: 未闭合的单引号字符串", line)
+		}
+		s := l.src[l.pos : l.pos+j]
+		l.pos += j + 1
+		return s, nil
+	}
+	var b strings.Builder
+	for {
+		if l.pos >= len(l.src) || l.src[l.pos] == '\n' {
+			return "", fmt.Errorf("第 %d 行: 未闭合的双引号字符串", line)
+		}
+		c := l.src[l.pos]
+		if c == '"' {
+			l.pos++
+			return b.String(), nil
+		}
+		if c != '\\' {
+			b.WriteByte(c)
+			l.pos++
+			continue
+		}
+		if l.pos+1 >= len(l.src) {
+			return "", fmt.Errorf("第 %d 行: 未闭合的双引号字符串", line)
+		}
+		e := l.src[l.pos+1]
+		switch e {
+		case 'n':
+			b.WriteByte('\n')
+		case 't':
+			b.WriteByte('\t')
+		case 'r':
+			b.WriteByte('\r')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case '"', '\\':
+			b.WriteByte(e)
+		case 'u', 'U':
+			n := 4
+			if e == 'U' {
+				n = 8
+			}
+			if l.pos+2+n > len(l.src) {
+				return "", fmt.Errorf("第 %d 行: 非法的 \\%c 转义", line, e)
+			}
+			v, err := strconv.ParseUint(l.src[l.pos+2:l.pos+2+n], 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("第 %d 行: 非法的 \\%c 转义", line, e)
+			}
+			b.WriteRune(rune(v))
+			l.pos += n
+		default:
+			return "", fmt.Errorf("第 %d 行: 不支持的转义 \\%c", line, e)
+		}
+		l.pos += 2
+	}
+}
+
+// ---- 语法：先解析为通用树（保留行号与重复检测），再映射到 Config ----
+
+type value struct {
+	kind string // string | int | bool | array | inline
+	str  string
+	num  int64
+	b    bool
+	arr  []value
+	tbl  *table
+	line int
+}
+
+func (v value) is(kind string) bool { return v.kind == kind }
+
+func (v value) describe() string {
+	switch v.kind {
+	case "string":
+		return fmt.Sprintf("字符串 %q", v.str)
+	case "int":
+		return fmt.Sprintf("整数 %d", v.num)
+	case "bool":
+		return fmt.Sprintf("布尔 %t", v.b)
+	case "array":
+		return "数组"
+	case "inline":
+		return "内联表"
+	}
+	return v.kind
+}
+
+// table 是一个保持键序的表（节或内联表）。
+type table struct {
+	keys []string
+	vals map[string]value
+	line int
+}
+
+func newTable() *table { return &table{vals: map[string]value{}} }
+
+type document struct {
+	root     *table // 任何节头之前的键值对
+	sections map[string]*table
+	order    []string // 节头出现顺序（点号连接的名称）
+}
+
+type parser struct {
+	toks []token
+	i    int
+}
+
+func (p *parser) cur() token { return p.toks[p.i] }
+
+func (p *parser) advance() token {
+	t := p.toks[p.i]
+	if t.kind != tEOF {
+		p.i++
+	}
+	return t
+}
+
+func (p *parser) fail(t token, format string, args ...any) error {
+	return fmt.Errorf("第 %d 行: %s", t.line, fmt.Sprintf(format, args...))
+}
+
+func describeTok(t token) string {
+	switch t.kind {
+	case tEOF:
+		return "文件结尾"
+	case tNewline:
+		return "换行"
+	}
+	return fmt.Sprintf("%q", t.text)
+}
+
+func (p *parser) expect(k kind, what string) (token, error) {
+	t := p.cur()
+	if t.kind != k {
+		return t, p.fail(t, "期望 %s，实际为 %s", what, describeTok(t))
+	}
+	return p.advance(), nil
+}
+
+// skipBlank 跳过换行（数组与内联表内部允许跨行）。
+func (p *parser) skipBlank() {
+	for p.cur().kind == tNewline {
+		p.advance()
+	}
+}
+
+// endOfLine 要求当前位于换行或文件结尾，并吞掉该换行。
+func (p *parser) endOfLine() error {
+	t := p.cur()
+	if t.kind == tEOF {
+		return nil
+	}
+	if t.kind != tNewline {
+		return p.fail(t, "行尾存在多余内容 %s", describeTok(t))
+	}
+	p.advance()
+	return nil
+}
+
+func parseTokens(toks []token) (*document, error) {
+	p := &parser{toks: toks}
+	d := &document{root: newTable(), sections: map[string]*table{}}
+	cur := d.root
+	for {
+		t := p.cur()
+		if t.kind == tEOF {
+			return d, nil
+		}
+		if t.kind == tNewline {
+			p.advance()
+			continue
+		}
+		if t.kind == tLBracket {
+			p.advance()
+			nameTok, err := p.expect(tIdent, "节名")
+			if err != nil {
+				return nil, err
+			}
+			names := []string{nameTok.text}
+			if p.cur().kind == tDot {
+				p.advance()
+				sub, err := p.expect(tIdent, "子节名")
+				if err != nil {
+					return nil, err
+				}
+				names = append(names, sub.text)
+			}
+			if _, err := p.expect(tRBracket, "]"); err != nil {
+				return nil, err
+			}
+			if p.cur().kind == tDot {
+				return nil, p.fail(p.cur(), "节头最多两段（[section] 或 [verify.<target>]）")
+			}
+			if err := p.endOfLine(); err != nil {
+				return nil, err
+			}
+			name := strings.Join(names, ".")
+			if d.sections[name] != nil {
+				return nil, p.fail(t, "重复节头 [%s]", name)
+			}
+			tbl := newTable()
+			tbl.line = t.line
+			d.sections[name] = tbl
+			d.order = append(d.order, name)
+			cur = tbl
+			continue
+		}
+		keyTok, err := p.expect(tIdent, "键名")
+		if err != nil {
+			return nil, err
+		}
+		if p.cur().kind == tDot {
+			return nil, p.fail(p.cur(), "不支持点号键 %q（仅节头可写作 [verify.<target>]）", keyTok.text)
+		}
+		if _, err := p.expect(tEqual, "="); err != nil {
+			return nil, err
+		}
+		v, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		if cur.vals[keyTok.text].kind != "" {
+			return nil, p.fail(keyTok, "重复键 %q", keyTok.text)
+		}
+		cur.keys = append(cur.keys, keyTok.text)
+		cur.vals[keyTok.text] = v
+		if err := p.endOfLine(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (p *parser) parseValue() (value, error) {
+	t := p.advance()
+	switch t.kind {
+	case tString:
+		return value{kind: "string", str: t.text, line: t.line}, nil
+	case tInt:
+		n, err := strconv.ParseInt(t.text, 10, 64)
+		if err != nil {
+			return value{}, p.fail(t, "整数超出范围 %q", t.text)
+		}
+		return value{kind: "int", num: n, line: t.line}, nil
+	case tBool:
+		return value{kind: "bool", b: t.text == "true", line: t.line}, nil
+	case tLBracket:
+		return p.parseArray(t)
+	case tLBrace:
+		return p.parseInline(t)
+	}
+	return value{}, p.fail(t, "期望值（字符串/整数/布尔/数组/内联表），实际为 %s", describeTok(t))
+}
+
+func (p *parser) parseArray(open token) (value, error) {
+	items := []value{}
+	for {
+		p.skipBlank()
+		if p.cur().kind == tEOF {
+			return value{}, p.fail(p.cur(), "第 %d 行的 [ 未闭合", open.line)
+		}
+		if p.cur().kind == tRBracket {
+			p.advance()
+			return value{kind: "array", arr: items, line: open.line}, nil
+		}
+		item, err := p.parseValue()
+		if err != nil {
+			return value{}, err
+		}
+		items = append(items, item)
+		p.skipBlank()
+		switch p.cur().kind {
+		case tComma:
+			p.advance()
+		case tRBracket:
+		case tEOF:
+			return value{}, p.fail(p.cur(), "第 %d 行的 [ 未闭合", open.line)
+		default:
+			return value{}, p.fail(p.cur(), "数组元素之后期望 , 或 ]，实际为 %s", describeTok(p.cur()))
+		}
+	}
+}
+
+func (p *parser) parseInline(open token) (value, error) {
+	tbl := newTable()
+	tbl.line = open.line
+	for {
+		p.skipBlank()
+		switch p.cur().kind {
+		case tRBrace:
+			p.advance()
+			return value{kind: "inline", tbl: tbl, line: open.line}, nil
+		case tEOF:
+			return value{}, p.fail(p.cur(), "第 %d 行的 { 未闭合", open.line)
+		}
+		keyTok, err := p.expect(tIdent, "内联表键名")
+		if err != nil {
+			return value{}, err
+		}
+		if _, err := p.expect(tEqual, "="); err != nil {
+			return value{}, err
+		}
+		v, err := p.parseValue()
+		if err != nil {
+			return value{}, err
+		}
+		if tbl.vals[keyTok.text].kind != "" {
+			return value{}, p.fail(keyTok, "重复键 %q", keyTok.text)
+		}
+		tbl.keys = append(tbl.keys, keyTok.text)
+		tbl.vals[keyTok.text] = v
+		p.skipBlank()
+		switch p.cur().kind {
+		case tComma:
+			p.advance()
+		case tRBrace:
+		case tEOF:
+			return value{}, p.fail(p.cur(), "第 %d 行的 { 未闭合", open.line)
+		default:
+			return value{}, p.fail(p.cur(), "内联表之后期望 , 或 }，实际为 %s", describeTok(p.cur()))
+		}
+	}
+}
+
+// ---- 语义：通用树 → Config ----
+
+func (t *table) errf(key, format string, args ...any) error {
+	return fmt.Errorf("第 %d 行: %s", t.vals[key].line, fmt.Sprintf(format, args...))
+}
+
+func (t *table) nonNegInt(key string) (int, error) {
+	v := t.vals[key]
+	if !v.is("int") {
+		return 0, t.errf(key, "%s 期望非负整数，实际为 %s", key, v.describe())
+	}
+	if v.num < 0 {
+		return 0, t.errf(key, "%s 不能为负数: %d", key, v.num)
+	}
+	if v.num > int64(^uint(0)>>1) {
+		return 0, t.errf(key, "%s 超出整数范围: %d", key, v.num)
+	}
+	return int(v.num), nil
+}
+
+func (t *table) boolField(key string) (bool, error) {
+	v := t.vals[key]
+	if !v.is("bool") {
+		return false, t.errf(key, "%s 期望布尔值（true/false），实际为 %s", key, v.describe())
+	}
+	return v.b, nil
+}
+
+func (c *Config) mapAgents(t *table) error {
+	for _, k := range t.keys {
+		var err error
+		switch k {
+		case "root_max_lines":
+			c.Agents.RootMaxLines, err = t.nonNegInt(k)
+		case "root_max_bytes":
+			c.Agents.RootMaxBytes, err = t.nonNegInt(k)
+		case "sub_max_lines":
+			c.Agents.SubMaxLines, err = t.nonNegInt(k)
+		case "sub_max_bytes":
+			c.Agents.SubMaxBytes, err = t.nonNegInt(k)
+		case "skip_dirs":
+			c.Agents.SkipDirs, err = stringArray(t, k, "agents.skip_dirs")
+		default:
+			return t.errf(k, "未知配置键 agents.%s", k)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Config) mapGuards(t *table) error {
+	for _, k := range t.keys {
+		var err error
+		switch k {
+		case "require_dev_temp_ignore":
+			c.Guards.RequireDevTempIgnore, err = t.boolField(k)
+		case "block_ai_push":
+			c.Guards.BlockAIPush, err = t.boolField(k)
+		case "block_tmp_paths":
+			c.Guards.BlockTmpPaths, err = t.boolField(k)
+		case "rules":
+			c.Guards.Rules, err = t.ruleNames(k)
+		default:
+			return t.errf(k, "未知配置键 guards.%s", k)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stringArray(t *table, key, full string) ([]string, error) {
+	v := t.vals[key]
+	if !v.is("array") {
+		return nil, t.errf(key, "%s 期望字符串数组，实际为 %s", full, v.describe())
+	}
+	out := make([]string, 0, len(v.arr))
+	for i, it := range v.arr {
+		if !it.is("string") || strings.TrimSpace(it.str) == "" {
+			return nil, fmt.Errorf("第 %d 行: %s 第 %d 项须为非空字符串", it.line, full, i+1)
+		}
+		out = append(out, it.str)
+	}
+	return out, nil
+}
+
+// ruleNames 解析 guards.rules：必须是内置规则名组成的字符串数组（空数组表示不启用），重复项按配置错误报错。
+func (t *table) ruleNames(key string) ([]string, error) {
+	const full = "guards.rules"
+	names, err := stringArray(t, key, full)
+	if err != nil {
+		return nil, err
+	}
+	if len(names) == 0 {
+		return nil, nil // 空数组与省略等价：不启用任何规则
+	}
+	seen := map[string]bool{}
+	for _, name := range names {
+		if !rules.Valid(name) {
+			return nil, t.errf(key, "%s 含未知规则名 %q（合法规则名: %s；详见 exdevai rules list）", full, name, strings.Join(rules.Names(), ", "))
+		}
+		if seen[name] {
+			return nil, t.errf(key, "%s 重复勾选规则 %q", full, name)
+		}
+		seen[name] = true
+	}
+	return names, nil
+}
+
+func (c *Config) mapTarget(name string, t *table) error {
+	target := VerifyTarget{Name: name}
+	for _, k := range t.keys {
+		if k != "steps" {
+			return t.errf(k, "未知配置键 [verify.%s].%s（仅支持 steps）", name, k)
+		}
+		v := t.vals[k]
+		if !v.is("array") {
+			return t.errf(k, "[verify.%s].steps 期望内联表数组，实际为 %s", name, v.describe())
+		}
+		for i, it := range v.arr {
+			if !it.is("inline") {
+				return fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项须为内联表（如 { cmd = \"...\", dir = \"\" }）", it.line, name, i+1)
+			}
+			st, err := buildStep(name, i+1, it.tbl)
+			if err != nil {
+				return err
+			}
+			target.Steps = append(target.Steps, st)
+		}
+	}
+	c.Targets = append(c.Targets, target)
+	return nil
+}
+
+func buildStep(target string, idx int, t *table) (Step, error) {
+	var st Step
+	for _, k := range t.keys {
+		v := t.vals[k]
+		switch k {
+		case "cmd", "dir":
+			if !v.is("string") {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 %s 期望字符串，实际为 %s", target, idx, k, v.describe())
+			}
+			if k == "cmd" {
+				st.Cmd = v.str
+			} else {
+				st.Dir = v.str
+			}
+		default:
+			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd 与 dir）", target, idx, k)
+		}
+	}
+	if strings.TrimSpace(st.Cmd) == "" {
+		return st, fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项缺少非空的 cmd", t.line, target, idx)
+	}
+	return st, nil
+}
+
+func (d *document) build() (*Config, error) {
+	if k := d.root.keys; len(k) > 0 {
+		return nil, fmt.Errorf("第 %d 行: 顶层键 %q 不受支持（请放入 [agents]、[guards] 或 [verify.<target>] 节）", d.root.vals[k[0]].line, k[0])
+	}
+	cfg := Default()
+	for _, name := range d.order {
+		head, sub, _ := strings.Cut(name, ".")
+		tbl := d.sections[name]
+		var err error
+		switch head {
+		case "agents":
+			if sub != "" {
+				return nil, fmt.Errorf("第 %d 行: 不支持的节头 [%s]（[agents] 不含子节）", tbl.line, name)
+			}
+			err = cfg.mapAgents(tbl)
+		case "guards":
+			if sub != "" {
+				return nil, fmt.Errorf("第 %d 行: 不支持的节头 [%s]（[guards] 不含子节）", tbl.line, name)
+			}
+			err = cfg.mapGuards(tbl)
+		case "verify":
+			if sub == "" {
+				return nil, fmt.Errorf("第 %d 行: verify 需要两段节头 [verify.<target>]", tbl.line)
+			}
+			err = cfg.mapTarget(sub, tbl)
+		default:
+			return nil, fmt.Errorf("第 %d 行: 未知配置节 [%s]（支持 [agents]、[guards]、[verify.<target>]）", tbl.line, name)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &cfg, nil
+}

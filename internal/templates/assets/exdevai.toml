@@ -1,0 +1,26 @@
+# exdevai 治理配置（由 `exdevai init` 生成；未写的键一律使用内置默认值）
+
+[agents]
+root_max_lines = 180       # 根 AGENTS.md 行数上限
+root_max_bytes = 16384     # 根 AGENTS.md LF 规范化字节上限
+sub_max_lines = 100        # 子目录 AGENTS.md 行数上限
+sub_max_bytes = 8192       # 子目录 AGENTS.md LF 规范化字节上限
+skip_dirs = ["node_modules", "dev_temp", "target", "dist", "dist-playground", ".git", "__pycache__", ".venv", "vendor"]
+
+[guards]
+require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
+block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
+block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
+# rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]   # 按需启用内置局部硬约束（exdevai rules list 查看；不写 = 零开销）
+
+# 跨平台门禁目标：可定义任意多个（如 [verify.docs]、[verify.go]、[verify.all]），用 `exdevai verify <target>` 执行
+[verify.go]
+steps = [
+  { cmd = "go vet ./..." },                 # dir 省略或 "" 表示仓库根；相对路径基于仓库根
+  { cmd = "go test -count=1 ./...", dir = "" },
+]
+
+[verify.docs]
+steps = [
+  { cmd = "exdevai check" },
+]

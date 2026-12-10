@@ -1,0 +1,344 @@
+package config
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/guohub8080/exdevai/internal/rules"
+)
+
+const fullTOML = `# exdevai 配置
+[agents]
+root_max_lines = 200 # 行内注释
+root_max_bytes = 20000
+sub_max_lines = 120
+sub_max_bytes = 9000
+skip_dirs = [
+  "node_modules",
+  'dev_temp',   # 单引号
+  "target",
+]
+
+[guards]
+require_dev_temp_ignore = false
+block_ai_push = true
+block_tmp_paths = false
+rules = ["git-lf", "py-utf8"]
+
+[verify.go]
+steps = [
+  { cmd = "go vet ./...", dir = "" },
+  { cmd = "go test -count=1 ./...", dir = "sub" },
+  { cmd = 'echo "引号" 与 # 井号', dir = '' },
+  { cmd = "go build ./..." },
+]
+
+[verify.docs]
+steps = [
+  { cmd = "exdevai check" },
+]
+
+[verify.empty]
+steps = []
+`
+
+func TestDefault(t *testing.T) {
+	cfg := Default()
+	if cfg.Agents.RootMaxLines != 180 || cfg.Agents.RootMaxBytes != 16384 ||
+		cfg.Agents.SubMaxLines != 100 || cfg.Agents.SubMaxBytes != 8192 {
+		t.Errorf("agents 默认值不符: %+v", cfg.Agents)
+	}
+	for _, d := range []string{"node_modules", "dev_temp", "target", "dist", "dist-playground", ".git", "__pycache__", ".venv", "vendor"} {
+		if !cfg.Agents.Skip(d) {
+			t.Errorf("skip_dirs 默认应含 %q", d)
+		}
+	}
+	if cfg.Agents.Skip("src") {
+		t.Error("src 不应在 skip_dirs 中")
+	}
+	if !cfg.Guards.RequireDevTempIgnore || !cfg.Guards.BlockAIPush || !cfg.Guards.BlockTmpPaths {
+		t.Errorf("guards 默认值不符: %+v", cfg.Guards)
+	}
+	if len(cfg.Targets) != 0 {
+		t.Errorf("默认不应有 verify targets: %+v", cfg.Targets)
+	}
+	if cfg.Guards.Rules != nil {
+		t.Errorf("guards.rules 默认应为空（不启用任何内置规则）: %q", cfg.Guards.Rules)
+	}
+}
+
+func TestParseGuardsRules(t *testing.T) {
+	// 省略、空数组与仅注释 = 不启用任何规则
+	for name, src := range map[string]string{
+		"省略":    "[guards]\nblock_ai_push = false\n",
+		"空数组":   "[guards]\nrules = []\n",
+		"跨行空数组": "[guards]\nrules = [\n]\n",
+		"只有注释行": "[guards]\n# rules = [\"git-lf\"]\n",
+	} {
+		cfg, err := Parse([]byte(src))
+		if err != nil {
+			t.Fatalf("%s: Parse 报错: %v", name, err)
+		}
+		if cfg.Guards.Rules != nil {
+			t.Errorf("%s: rules 应为空, 实际 %q", name, cfg.Guards.Rules)
+		}
+	}
+	// 勾选顺序原样保留（check 按该顺序输出），其余 guards 键不受影响
+	cfg, err := Parse([]byte("[guards]\nrules = [\n  'py-utf8',\n  \"git-lf\",   # 尾逗号与行内注释\n]\n"))
+	if err != nil {
+		t.Fatalf("Parse 报错: %v", err)
+	}
+	if want := []string{"py-utf8", "git-lf"}; !reflect.DeepEqual(cfg.Guards.Rules, want) {
+		t.Errorf("rules = %q, 期望 %q", cfg.Guards.Rules, want)
+	}
+	if !cfg.Guards.RequireDevTempIgnore || !cfg.Guards.BlockAIPush || !cfg.Guards.BlockTmpPaths {
+		t.Errorf("未写的 guards 键应保持默认值: %+v", cfg.Guards)
+	}
+}
+
+func TestLoadMissingFileUsesDefaults(t *testing.T) {
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatalf("配置缺失应回落默认值，却报错: %v", err)
+	}
+	if !reflect.DeepEqual(*cfg, Default()) {
+		t.Errorf("缺失文件应得到默认值: %+v", *cfg)
+	}
+}
+
+func TestParseFull(t *testing.T) {
+	cfg, err := Parse([]byte(fullTOML))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Agents.RootMaxLines != 200 || cfg.Agents.RootMaxBytes != 20000 ||
+		cfg.Agents.SubMaxLines != 120 || cfg.Agents.SubMaxBytes != 9000 {
+		t.Errorf("agents 解析不符: %+v", cfg.Agents)
+	}
+	if got := strings.Join(cfg.Agents.SkipDirs, ","); got != "node_modules,dev_temp,target" {
+		t.Errorf("skip_dirs = %q", got)
+	}
+	if cfg.Guards.RequireDevTempIgnore || !cfg.Guards.BlockAIPush || cfg.Guards.BlockTmpPaths {
+		t.Errorf("guards 解析不符: %+v", cfg.Guards)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "go,docs,empty" {
+		t.Fatalf("targets = %q（应保持定义顺序）", got)
+	}
+	goTarget, ok := cfg.Target("go")
+	if !ok || len(goTarget.Steps) != 4 {
+		t.Fatalf("verify.go 解析不符: %+v", goTarget)
+	}
+	want := []Step{
+		{Cmd: "go vet ./...", Dir: ""},
+		{Cmd: "go test -count=1 ./...", Dir: "sub"},
+		{Cmd: `echo "引号" 与 # 井号`, Dir: ""},
+		{Cmd: "go build ./...", Dir: ""},
+	}
+	for i, w := range want {
+		if goTarget.Steps[i] != w {
+			t.Errorf("steps[%d] = %+v, 期望 %+v", i, goTarget.Steps[i], w)
+		}
+	}
+	if docs, _ := cfg.Target("docs"); len(docs.Steps) != 1 || docs.Steps[0].Cmd != "exdevai check" {
+		t.Errorf("verify.docs 解析不符: %+v", docs)
+	}
+	if empty, _ := cfg.Target("empty"); len(empty.Steps) != 0 {
+		t.Errorf("空 steps 应解析为空: %+v", empty)
+	}
+	if _, ok := cfg.Target("nope"); ok {
+		t.Error("未定义的 target 不应被找到")
+	}
+}
+
+func TestParsePartialMergesDefaults(t *testing.T) {
+	cfg, err := Parse([]byte("[agents]\nroot_max_lines = 50\n\n[guards]\nblock_ai_push = false\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	def := Default()
+	if cfg.Agents.RootMaxLines != 50 {
+		t.Errorf("root_max_lines = %d, 期望 50", cfg.Agents.RootMaxLines)
+	}
+	if cfg.Agents.RootMaxBytes != def.Agents.RootMaxBytes || cfg.Agents.SubMaxLines != def.Agents.SubMaxLines ||
+		cfg.Agents.SubMaxBytes != def.Agents.SubMaxBytes {
+		t.Errorf("未写的键应保持默认: %+v", cfg.Agents)
+	}
+	if len(cfg.Agents.SkipDirs) != len(def.Agents.SkipDirs) {
+		t.Errorf("skip_dirs 应保持默认: %v", cfg.Agents.SkipDirs)
+	}
+	if cfg.Guards.BlockAIPush || !cfg.Guards.RequireDevTempIgnore || !cfg.Guards.BlockTmpPaths {
+		t.Errorf("guards 部分覆盖不符: %+v", cfg.Guards)
+	}
+}
+
+func TestParseCRLFAndBOM(t *testing.T) {
+	crlf := "\xef\xbb\xbf[agents]\r\nroot_max_lines = 7\r\nskip_dirs = [\r\n  \"a\",\r\n]\r\n"
+	cfg, err := Parse([]byte(crlf))
+	if err != nil {
+		t.Fatalf("CRLF + BOM 配置应可解析: %v", err)
+	}
+	if cfg.Agents.RootMaxLines != 7 || len(cfg.Agents.SkipDirs) != 1 {
+		t.Errorf("CRLF 配置解析不符: %+v", cfg.Agents)
+	}
+}
+
+func TestParseStringForms(t *testing.T) {
+	cfg, err := Parse([]byte(`
+[agents]
+skip_dirs = [
+  "a\\b",        # 反斜杠转义
+  "q\"uote",     # 双引号转义
+  'say "hi"',    # 单引号字面量
+  "tab\there",
+]
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	want := []string{`a\b`, `q"uote`, `say "hi"`, "tab\there"}
+	if len(cfg.Agents.SkipDirs) != len(want) {
+		t.Fatalf("skip_dirs = %q", cfg.Agents.SkipDirs)
+	}
+	for i := range want {
+		if cfg.Agents.SkipDirs[i] != want[i] {
+			t.Errorf("skip_dirs[%d] = %q, 期望 %q", i, cfg.Agents.SkipDirs[i], want[i])
+		}
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := map[string]string{
+		"重复键":            "[agents]\nroot_max_lines = 1\nroot_max_lines = 2\n",
+		"重复键（内联表）":       "[verify.go]\nsteps = [ { cmd = \"a\", cmd = \"b\" } ]\n",
+		"重复节头":           "[agents]\n\n[agents]\n",
+		"未闭合双引号":         "[agents]\nsub_max_lines = \"abc\n",
+		"未闭合单引号":         "[agents]\nsub_max_lines = 'abc\n",
+		"未闭合数组":          "[agents]\nskip_dirs = [ \"a\",\n",
+		"未闭合内联表":         "[verify.go]\nsteps = [ { cmd = \"a\" }\n",
+		"未闭合节头":          "[agents\nroot_max_lines = 1\n",
+		"不支持的转义":         "[agents]\nsub_max_lines = \"a\\qb\"\n",
+		"行尾多余内容":         "[agents]\nroot_max_lines = 1 2\n",
+		"数组缺逗号":          "[agents]\nskip_dirs = [ \"a\" \"b\" ]\n",
+		"非法裸值":           "[agents]\nsub_max_lines = abc def\n",
+		"浮点数不受支持":        "[agents]\nroot_max_lines = 1.5\n",
+		"点号键不受支持":        "agents.root_max_lines = 1\n",
+		"三段节头":           "[a.b.c]\nx = 1\n",
+		"顶层键":            "packs = [\"core\"]\n",
+		"未知节":            "[agent]\nroot_max_lines = 1\n",
+		"未知键":            "[agents]\nroot_max_line = 1\n",
+		"verify 缺子节":     "[verify]\nsteps = []\n",
+		"agents 子节":      "[agents.x]\ny = 1\n",
+		"整数类型不符":         "[agents]\nroot_max_lines = \"180\"\n",
+		"布尔类型不符":         "[guards]\nblock_ai_push = 1\n",
+		"负数上限":           "[agents]\nroot_max_lines = -1\n",
+		"数组类型不符":         "[agents]\nskip_dirs = \"a\"\n",
+		"数组元素须为字符串":      "[agents]\nskip_dirs = [ 1 ]\n",
+		"数组元素不能为空":       "[agents]\nskip_dirs = [ \" \" ]\n",
+		"steps 须为数组":     "[verify.go]\nsteps = { cmd = \"a\" }\n",
+		"steps 元素须为内联表":  "[verify.go]\nsteps = [ \"a\" ]\n",
+		"steps 元素缺 cmd":  "[verify.go]\nsteps = [ { dir = \"\" } ]\n",
+		"steps 的 cmd 为空": "[verify.go]\nsteps = [ { cmd = \"  \" } ]\n",
+		"steps 含未知键":     "[verify.go]\nsteps = [ { cmd = \"a\", timeout = 3 } ]\n",
+		"rules 未知规则名":    "[guards]\nrules = [\"git_lf\"]\n",
+		"rules 规则名大小写":   "[guards]\nrules = [\"Git-LF\"]\n",
+		"rules 重复勾选":     "[guards]\nrules = [\"git-lf\", \"git-lf\"]\n",
+		"rules 须为数组":     "[guards]\nrules = \"git-lf\"\n",
+		"rules 元素须为字符串":  "[guards]\nrules = [ true ]\n",
+		"rules 元素不能为空":   "[guards]\nrules = [ \"\" ]\n",
+		"rules 元素含空白":    "[guards]\nrules = [ \" git-lf\" ]\n",
+		"target 含未知键":    "[verify.go]\nsteps = []\ntimeout = 3\n",
+		"非法 UTF-8":       "[agents]\nskip_dirs = [ \"\xff\" ]\n",
+		"整数溢出":           "[agents]\nroot_max_lines = 99999999999999999999\n",
+	}
+	for name, src := range cases {
+		if _, err := Parse([]byte(src)); err == nil {
+			t.Errorf("%s: 期望报错，实际解析成功", name)
+		} else if !strings.Contains(err.Error(), "第 ") && name != "非法 UTF-8" {
+			t.Errorf("%s: 错误应带行号，实际: %v", name, err)
+		}
+	}
+}
+
+func TestLoadReportsFileName(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, FileName), []byte("[agents]\nroot_max_lines = \"x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(root)
+	if err == nil || !strings.Contains(err.Error(), "exdevai.toml") {
+		t.Fatalf("Load 应返回带文件名的错误，实际: %v", err)
+	}
+}
+
+// 本仓库自举配置必须能被解析器完整读取。
+func TestRepoConfigParses(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", FileName))
+	if err != nil {
+		t.Skipf("未找到仓库配置: %v", err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		t.Fatalf("解析仓库 exdevai.toml 失败: %v", err)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "go,docs,cross" {
+		t.Errorf("仓库 targets = %q", got)
+	}
+	if cfg.Agents.RootMaxLines != 180 || cfg.Agents.RootMaxBytes != 16384 {
+		t.Errorf("仓库 agents 上限解析不符: %+v", cfg.Agents)
+	}
+	if !cfg.Guards.BlockAIPush || !cfg.Guards.BlockTmpPaths || !cfg.Guards.RequireDevTempIgnore {
+		t.Errorf("仓库 guards 解析不符: %+v", cfg.Guards)
+	}
+	if want := []string{"git-lf", "no-tracked-bin", "no-tmp-hardcode"}; !reflect.DeepEqual(cfg.Guards.Rules, want) {
+		t.Fatalf("仓库 guards.rules 应为 %q, 实际 %q（v0.2 自举启用 3 条内置规则）", want, cfg.Guards.Rules)
+	}
+	goTarget, _ := cfg.Target("go")
+	if len(goTarget.Steps) != 2 || goTarget.Steps[0].Cmd != "go vet ./..." || goTarget.Steps[1].Cmd != "go test -count=1 ./..." {
+		t.Errorf("仓库 verify.go 解析不符: %+v", goTarget)
+	}
+}
+
+// 未知规则名的报错必须列出全部合法规则名，并带行号与文件名，方便直接改对。
+func TestUnknownRuleListsValidNames(t *testing.T) {
+	_, err := Parse([]byte("[guards]\nblock_ai_push = true\nrules = [\"no-tmp-hardcode\", \"no-such-rule\"]\n"))
+	if err == nil {
+		t.Fatal("未知规则名应报错")
+	}
+	for _, want := range append(rules.Names(), "no-such-rule", "第 3 行") {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误信息应含 %q，实际: %v", want, err)
+		}
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, FileName), []byte("[guards]\nrules = [\"bogus\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(root); err == nil || !strings.Contains(err.Error(), FileName) {
+		t.Errorf("Load 应返回带文件名的错误，实际: %v", err)
+	}
+}
+
+// 自举：本仓库勾选的内置规则必须在自身源码上通过（检测器里合法的临时目录模式串以行内标记豁免）。
+// 本测试只能放在 config 包：config 依赖 rules，反过来会在测试里形成导入环。
+func TestRepoRulesPassOnSelf(t *testing.T) {
+	root := filepath.Join("..", "..")
+	data, err := os.ReadFile(filepath.Join(root, FileName))
+	if err != nil {
+		t.Skipf("未找到仓库配置: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		t.Skipf("不是 Git 工作区，跳过自举: %v", err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		t.Fatalf("解析仓库 exdevai.toml 失败: %v", err)
+	}
+	var out bytes.Buffer
+	if ok, err := rules.Run(rules.Options{Root: root, Out: &out}, cfg.Guards.Rules); err != nil || !ok {
+		t.Errorf("仓库自身未通过已启用的内置规则: (%v, %v)\n%s", ok, err, out.String())
+	}
+}

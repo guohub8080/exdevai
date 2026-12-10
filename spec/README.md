@@ -1,4 +1,4 @@
-# exdevai 设计大纲（v0.1 规格蓝图）
+# exdevai 设计大纲（v0.2 规格蓝图）
 
 > 本文档是给人看、给规划 AI 审阅的**唯一设计大纲**。不记录实时跑分或施工流水账；架构演进记录归 `docs/decisions/`。
 
@@ -20,14 +20,17 @@
 cmd/exdevai/main.go        # 薄入口：参数解析与子命令分派，映射退出码 0 / 1 / 2
 internal/
 ├── config/                # exdevai.toml 零依赖子集解析器 + 默认值模型
-├── frontmatter/           # 工单 YAML frontmatter 最小子集解析与状态改写
-├── glob/                  # POSIX 风格 glob（* 不跨 /，** 跨 /）+ 双列表写锁相交判定
+├── frontmatter/           # 工单 / 经验卡 YAML frontmatter 解析、状态改写与标量安全写出（Scalar/FlowScalar）
+├── glob/                  # POSIX 风格 glob（* 不跨 /，** 独占一段）+ NFA 积构造精确写锁相交判定
 ├── gitutil/               # 纯 os/exec 封装 git -C <root>（-z / --no-renames / -uall，返回 POSIX /）
+│   └── gitutiltest/       # 仅测试用：t.TempDir() 真实 Git 沙箱助手（不进最终二进制）
 ├── governance/            # 全部治理检查（check）与写锁越界检查（scope）
 ├── verify/                # 跨平台门禁执行器（打印 [env] 印章、透传输出与真实退出码）
 ├── handoff/               # 工单状态机命令（status / new / close）
 ├── hooks/                 # 硬拦截实现（pre-commit / pre-push / agent-guard PreToolUse）
-└── templates/             # //go:embed 内置脚手架模板（toml / handoffs / gitattributes / githooks）
+├── knowledgebase/         # 柔性个人填坑库（index / search / show / add / inbox；严禁简拼）
+├── rules/                 # 内置按需勾选的局部硬约束（git-lf / no-tracked-bin / py-utf8 / no-tmp-hardcode / rust-no-unwrap）
+└── templates/             # //go:embed 内置脚手架模板与官方 SKILL.md
 ```
 
 ---
@@ -49,6 +52,7 @@ skip_dirs = ["node_modules", "dev_temp", "target", "dist", "dist-playground", ".
 require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
 block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
 block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
+rules = []                       # 可选勾选内置局部硬约束（未知或重复规则名 exit 2）
 
 [verify.<target>]                # 可定义任意多个目标，如 [verify.docs]、[verify.go]、[verify.all]
 steps = [
@@ -64,7 +68,7 @@ steps = [
 - 标量键值：整数（`180`）、布尔（`true`/`false`）、字符串（双引号/单引号）；
 - 字符串数组：`key = ["a", "b"]`（支持跨多行，允许尾逗号）；
 - 内联表数组（供 `steps` 使用）：`steps = [ { cmd = "...", dir = "..." }, ... ]`（支持跨多行，允许尾逗号，`dir` 可省略）；
-- 重复键或未闭合引号/括号必须报错。
+- 重复键、未知节/未知键、或未闭合引号/括号均按配置错误明确报错（exit 2，宁严勿松，防止拼写错误静默放过）。
 
 ---
 
@@ -85,31 +89,34 @@ steps = [
 - 传入 `--hooks` 时：生成 `.githooks/pre-commit` 与 `.githooks/pre-push`（带可执行位 `0755`，内容调用 `exdevai hook pre-commit` / `exdevai hook pre-push`），并提示执行 `git config core.hooksPath .githooks`（或提供 `--activate-hooks` 直接写入本仓 git config）。
 
 ### 2. `exdevai check [--no-strict-size]`
-依次执行 **5 项机械检查**（任一项失败均汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
+依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
 1. **工单格式与状态检查**：
    - 检查 `handoffs/TEMPLATE.md`（存在时）与 `handoffs/active/*.md`（跳过 `.` 开头文件）；
    - frontmatter 必填键：`id`、`status`、`owner`、`base_commit`、`writable_paths`（`platforms_required` 可选，缺省视为 `["any"]`）；
    - `status` 枚举：`DRAFT | OPEN | IN_PROGRESS | BLOCKED | PARTIAL_VERIFIED | READY_FOR_REVIEW | CLOSED`；`handoffs/active/` 下禁止 `CLOSED`；
-   - 正文必须含 `## 1. ORDER` 与 `## 2. RECEIPT`（正则 `^##\s+1\.\s+ORDER(?![A-Za-z])` 与 `^##\s+2\.\s+RECEIPT(?![A-Za-z])`）。
+   - 正文必须含 `## 1. ORDER` 与 `## 2. RECEIPT`（标题词后不能紧跟 ASCII 字母；Go 标准 `regexp` 无负向先行，用等价边界匹配，不引入第三方库）。
 2. **跨平台验收矩阵一致性检查**：
    - 当工单 `status == READY_FOR_REVIEW` 且 `platforms_required` 非空且不等于 `["any"]` 时，解析 `## 2. RECEIPT` 中的 Markdown 表格（格式：`| 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |`）；
    - 要求每个必验平台都存在一行、结论列为 `PASS`（大小写不敏感）、且所有必验平台的验收 commit 非空且**完全一致**；否则 `[FAIL]`（提示应保持 `PARTIAL_VERIFIED`）。
 3. **活跃工单写锁不相交检查**：
    - 扫描 `handoffs/active/*.md` 中 `status ∈ {OPEN, IN_PROGRESS, PARTIAL_VERIFIED}` 的工单；
-   - 任意两张工单的 `writable_paths` 若存在模式重叠（例如完全相同、一方字面路径匹配另一方 glob、或两方静态目录前缀互相包含，含 `**`），输出 `[FAIL]` 列出冲突工单与规则对。
+   - 将两份 `writable_paths` 的 glob 编译为 NFA 做积构造可达性精确判定（`**` 必须独占一段，`a/**` 不含 `a` 自身，前导/尾部 `/` 与 `.`/`..` 段报错 exit 2）；存在共同可达路径时输出 `[FAIL]` 列出冲突工单与规则对。
 4. **`AGENTS.md` 尺寸硬上限检查**：
-   - 行数 = 按 `\r\n` / `\n` 拆分行数；字节数 = **LF 规范化后的 UTF-8 字节数**（先将 `\r\n` 替换为 `\n` 再算 `len([]byte)`）；
+   - 行数 = `wc -l` 语义（末尾换行不计为空行）；字节数 = **LF 规范化后的 UTF-8 字节数**（先将 `\r\n` 替换为 `\n` 再算 `len([]byte)`）；
    - 检查根 `AGENTS.md`（若存在）与深度 ≤ 3 的子目录 `AGENTS.md`（跳过 `skip_dirs` 与 `.` 开头目录）；默认超限即 `[FAIL]`（传 `--no-strict-size` 仅打 `[INFO]`）。
 5. **`dev_temp/` 守卫**（当 `guards.require_dev_temp_ignore == true`）：
    - 检查根 `.gitignore` 包含 `dev_temp` 或 `dev_temp/` 有效规则（忽略注释行）；
    - 执行 `git ls-files dev_temp` 必须为空，否则 `[FAIL]` 列出被误跟踪路径。
+6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
+   - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB，每条最多打印 50 处）；`git-lf` 直接检查根 `.gitattributes` 工作区文件。
+   - 5 条内置规则：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
 
-### 3. `exdevai scope [ticket-path] [--commits sha1,sha2]`
-- 若省略 `ticket-path`：自动在 `handoffs/active/*.md` 中寻找 `status == IN_PROGRESS` 的工单——恰好 1 张时自动选中；0 张时打印 `[INFO]` 并返回 `0`（方便 `pre-commit` 无活跃工单时放行）；多于 1 张时返回 `2` 并提示显式指定工单路径或设置 `EXDEVAI_TICKET`。
+### 3. `exdevai scope [ticket-id-or-path] [--commits sha1,sha2]`
+- 位置参数与 `EXDEVAI_TICKET` 均支持**工单 id 或路径**；若省略：自动在 `handoffs/active/*.md` 中寻找 `status == IN_PROGRESS` 的工单——恰好 1 张时自动选中；0 张时打印 `[INFO]` 并返回 `0`（方便 `pre-commit` 无活跃工单时放行）；多于 1 张时返回 `2` 并提示显式指定工单或设置 `EXDEVAI_TICKET`。
 - 读取工单 `base_commit` 与 `writable_paths`（全部按 POSIX `/` 编译 glob）：
   - 未传 `--commits`：改动集合 = `git diff --name-only -z --no-renames <base_commit>..HEAD` ∪ `git status --porcelain=v1 -z -uall`（重命名/复制记录两侧路径均纳入）；
   - 传入 `--commits`：逐个验证 commit 存在后用 `git diff-tree --no-commit-id --name-only -r -m --root -z <sha>` 汇总 ∪ `git status --porcelain=v1 -z -uall`。
-- 放行工单文件自身（统一 POSIX 相对路径比对），其余任何路径不匹配 `writable_paths` 则打印全部越界路径并返回 `1`。
+- 仅放行被选中的工单文件自身（统一 POSIX 相对路径比对；同分支其他工单须在独立分支或先于本单 `base_commit` 入库，否则使用 `--commits`），其余任何路径不匹配 `writable_paths` 则打印全部越界路径并返回 `1`。
 
 ### 4. `exdevai verify <target>`
 - 从 `exdevai.toml` 读取 `[verify.<target>]` 的 `steps`；未定义该 target 时列出可用 targets 并返回 `2`。
@@ -117,7 +124,7 @@ steps = [
 - 依次执行每条 `step`：
   - 打印 `==> [序号. cmd]`；
   - 在 `dir`（空为仓库根）中执行命令（macOS/Linux 用 `sh -c`，Windows 用 `cmd /C` 或优先解析常规参数；统一直接继承 `os.Stdout` / `os.Stderr` 不缓冲）；
-  - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出，不跑后续步骤。
+  - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
 
 ### 5. `exdevai handoff <status|new|close>`
 - `exdevai handoff status`：表格打印 `handoffs/active/*.md` 的 `id | status | owner | platforms | writable_paths`；为空时打印 `[INFO] 无活跃工单`。
@@ -131,18 +138,31 @@ steps = [
 - `hook pre-push`：
   - 当 `guards.block_ai_push == true` 且环境变量 `EXDEVAI_ALLOW_PUSH != "1"` 时，向 stderr 打印 `[BLOCKED] 禁止 AI 执行 git push（人类推送请设置 EXDEVAI_ALLOW_PUSH=1 或加 --no-verify）` 并 `exit 1`；否则 `exit 0`。
 - `hook agent-guard`（面向 AI Agent `PreToolUse`）：
-  - 从 stdin 读取 JSON（宽容解析，兼容多种 Agent 字段形态）：
+  - 从 stdin 读取 JSON（宽容解析，兼容多种 Agent 字段形态；若事件 JSON 自带 `cwd`，以其作为相对路径基准）：
     - 提取 `tool_name`（或 `tool`）与 `tool_input`（或 `input` / `arguments`）；
-    - **写文件类工具**（识别常见路径键：`path`、`file_path`、`Path`、`target_file`、`TargetFile`）：当存在活跃写锁（`EXDEVAI_TICKET` 或唯一 `IN_PROGRESS` 工单）时，将目标路径转为相对仓库根的 POSIX 路径（仓库内路径若不在 `writable_paths` 且不是工单自身 → stderr 打印 `[BLOCKED] 路径越过工单写锁: <path>` 并 **`exit 2`**）；
+    - **只读工具豁免**：`Read` / `ReadFile` / `Grep` / `Glob` / `LS` 等只读工具不落盘，不触发写锁拦截；
+    - **写文件类工具**（识别常见路径键：`path`、`file_path`、`Path`、`target_file`、`TargetFile`，以及 `apply_patch` 类自由文本补丁中的目标路径）：当存在活跃写锁（`EXDEVAI_TICKET` 或唯一 `IN_PROGRESS` 工单）时，将目标路径转为相对仓库根的 POSIX 路径（仓库内路径若不在 `writable_paths` 且不是工单自身 → stderr 打印 `[BLOCKED] 路径越过工单写锁: <path>` 并 **`exit 2`**）；
     - **命令执行类工具**（识别常见命令键：`command`、`CommandLine`、`cmd`）：
-      - 若 `guards.block_ai_push` 开启且命中 `git push`（忽略引号内无关注释的常规命令词边界匹配）且 `EXDEVAI_ALLOW_PUSH != "1"` → stderr `[BLOCKED]` + **`exit 2`**；
-      - 若 `guards.block_tmp_paths` 开启且命令出现向 `/tmp/` 或 `/private/tmp/` 写入/创建工作树 → stderr `[BLOCKED]` + **`exit 2`**；
+      - 若 `guards.block_ai_push` 开启且命中 `git push`（忽略引号内字面量与注释，递归解析 `sh -c`/`eval`）且 `EXDEVAI_ALLOW_PUSH != "1"` → stderr `[BLOCKED]` + **`exit 2`**；
+      - 若 `guards.block_tmp_paths` 开启，采用 fail-closed：除 `cat`/`ls`/`grep`/`find` 等纯读命令外，任何引用 `/tmp` 或 `/private/tmp` 的命令一律拦截 → stderr `[BLOCKED]` + **`exit 2`**；
   - 合法或非拦截工具直接 `exit 0`；stdin 为空或非 JSON 时报错 `exit 2`（防静默放过坏配置）。
+
+### 7. `exdevai knowledgebase <index|search|show|add|inbox>`（严禁简拼）
+- 可在 Git 仓库外运行；根目录优先级：`--dir <path>` > `EXDEVAI_KNOWLEDGEBASE_DIR` > `~/.exdevai/knowledgebase`。
+- 正式卡在根目录，待审提案在 `inbox/`；`tags` 仅作语义检索线索，不做机械过滤。
+- `index [--inbox]` 输出 `id | title | tags`；`search <keyword...>` 仅搜正式卡（元数据命中记 2 分、正文记 1 分，得分降序 + id 升序）；`show [--inbox] <id...>` 打印全文；`add` 默认入 `inbox/`（新建 id 满足 `^[a-z0-9][a-z0-9_-]{0,63}$`，省略时由标题生成且撞名追时间戳，显式 `--id` 撞名 exit 2，重名检查覆盖双区）；`inbox list|approve|reject` 完成审阅。
+- 回归测试 `TestKnowledgebaseNeverAbbreviated` 机械守卫全仓非测试源码、内置资产与 README 不出现简拼标识符。
+
+### 8. `exdevai rules list`
+- 可在任意目录运行；打印全部内置局部硬约束 `name | description`，位于可读配置的仓库内时附当前已勾选条数。
+
+### 9. `exdevai skill <print|install>`
+- 可在任意目录运行；内置 ≤60 行 `SKILL.md`（`//go:embed`）；`print` 原样输出，`install [--dir <path>] [--force]` 默认幂等安装至 `~/.agents/skills/exdevai/SKILL.md`。
 
 ---
 
 ## 五、质量与测试红线
 
-1. **全包单元测试**：`config`、`frontmatter`、`glob`、`governance`、`verify`、`handoff`、`hooks` 必须各有完备 `*_test.go`，所有涉及 Git 的测试在 `t.TempDir()` 内用真实 `git init` 沙箱执行（零污染主仓库）。
+1. **全包单元测试**：所有 `internal/*` 与 `cmd/exdevai` 必须各有完备 `*_test.go`，所有涉及 Git / 知识库 / Skill 安装的测试一律隔离在 `t.TempDir()` 与假 `HOME` 中执行（零污染主仓库与宿主目录）。
 2. **跨平台必测用例**：Windows 风格 `\` 路径归一化、CRLF 文件字节计数不误报、`*` 不跨 `/` 与 `**/` 零段匹配、多工单写锁重叠判定、`PARTIAL_VERIFIED` vs `READY_FOR_REVIEW` 不同 SHA 拦截、`hook pre-commit` 暂存区越界拦截、`hook agent-guard` JSON 输入拦截与放行。
 3. **交叉编译验证**：每次交付必须在 macOS 上通过 `GOOS=windows GOARCH=amd64 go build` 与 `GOOS=linux GOARCH=amd64 go build` 零错误编出二进制（输出到 `dev_temp/` 后测完可删）。

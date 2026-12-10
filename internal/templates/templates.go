@@ -1,0 +1,161 @@
+// Package templates 内置 exdevai init 所需的全部脚手架模板与官方 Skill（//go:embed），
+// 并实现两者各自的幂等落盘：已存在的文件绝不静默覆盖。
+package templates
+
+import (
+	"bytes"
+	"embed"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/guohub8080/exdevai/internal/gitutil"
+)
+
+//go:embed assets
+var embedded embed.FS
+
+// InitOptions 是 exdevai init 的选项。
+type InitOptions struct {
+	Hooks         bool // 生成 .githooks/pre-commit 与 .githooks/pre-push（0755）
+	ActivateHooks bool // 同时写入 git config core.hooksPath .githooks（隐含 Hooks）
+	Force         bool // 覆盖已存在的脚手架文件
+}
+
+// TOML 返回内置的 exdevai.toml 模板。
+func TOML() []byte { return asset("exdevai.toml") }
+
+// Gitattributes 返回内置的 .gitattributes 模板。
+func Gitattributes() []byte { return asset("gitattributes") }
+
+// HandoffREADME 返回内置的 handoffs/README.md 模板。
+func HandoffREADME() []byte { return asset("handoffs/README.md") }
+
+// HandoffTemplate 返回内置的 handoffs/TEMPLATE.md（新工单的母版）。
+func HandoffTemplate() []byte { return asset("handoffs/TEMPLATE.md") }
+
+// PreCommit / PrePush 返回内置 Git Hook 脚本。
+func PreCommit() []byte { return asset("githooks/pre-commit") }
+
+func PrePush() []byte { return asset("githooks/pre-push") }
+
+// asset 读取内置模板并统一为 LF 行尾（嵌入内容会随检出平台的 autocrlf 而变化）。
+func asset(name string) []byte {
+	data, err := embedded.ReadFile("assets/" + name)
+	if err != nil {
+		panic("exdevai/templates: 缺少内置模板 " + name) // 编译期已保证存在
+	}
+	return bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+}
+
+type scaffold struct {
+	rel  string
+	data []byte
+	mode fs.FileMode
+}
+
+// Init 在仓库根幂等初始化治理脚手架，逐行打印结果；任何写入失败都返回错误。
+func Init(root string, opt InitOptions, out io.Writer) error {
+	if opt.ActivateHooks {
+		opt.Hooks = true
+	}
+	files := []scaffold{
+		{"exdevai.toml", TOML(), 0o644},
+		{"handoffs/README.md", HandoffREADME(), 0o644},
+		{"handoffs/TEMPLATE.md", HandoffTemplate(), 0o644},
+		{"handoffs/active/.gitkeep", nil, 0o644},
+		{"handoffs/archive/.gitkeep", nil, 0o644},
+		{".gitattributes", Gitattributes(), 0o644},
+	}
+	if opt.Hooks {
+		files = append(files,
+			scaffold{".githooks/pre-commit", PreCommit(), 0o755},
+			scaffold{".githooks/pre-push", PrePush(), 0o755},
+		)
+	}
+	for _, f := range files {
+		path := filepath.Join(root, filepath.FromSlash(f.rel))
+		_, statErr := os.Lstat(path)
+		switch {
+		case statErr == nil && !opt.Force:
+			fmt.Fprintf(out, "[INFO] 已存在，跳过: %s\n", f.rel)
+			continue
+		case statErr != nil && !errors.Is(statErr, fs.ErrNotExist):
+			return fmt.Errorf("检查 %s: %w", f.rel, statErr)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return fmt.Errorf("创建目录: %w", err)
+		}
+		if err := os.WriteFile(path, f.data, f.mode); err != nil {
+			return fmt.Errorf("写入 %s: %w", f.rel, err)
+		}
+		// WriteFile 不会改动已存在文件的权限位：--force 覆盖钩子后补一次 chmod
+		if f.mode&0o111 != 0 {
+			if err := os.Chmod(path, f.mode); err != nil {
+				return fmt.Errorf("设置 %s 可执行位: %w", f.rel, err)
+			}
+		}
+		if statErr == nil {
+			fmt.Fprintf(out, "[OK] 已覆盖: %s\n", f.rel)
+		} else {
+			fmt.Fprintf(out, "[OK] 已创建: %s\n", f.rel)
+		}
+	}
+	if err := ensureGitignore(root, out); err != nil {
+		return err
+	}
+	if opt.Hooks {
+		if opt.ActivateHooks {
+			if err := gitutil.SetConfig(root, "core.hooksPath", ".githooks"); err != nil {
+				return fmt.Errorf("激活 Git Hooks 失败: %w", err)
+			}
+			fmt.Fprintln(out, "[OK] 已激活 Git Hooks: git config core.hooksPath .githooks")
+		} else {
+			fmt.Fprintln(out, "[INFO] 请执行以激活 Git Hooks: git config core.hooksPath .githooks")
+		}
+	}
+	fmt.Fprintf(out, "[OK] exdevai 初始化完成: %s\n", root)
+	return nil
+}
+
+// ensureGitignore 保证根 .gitignore 含 dev_temp/ 规则：缺失文件则创建，已有文件缺规则则在末尾追加一行，
+// 其余内容与行尾风格（LF / CRLF）原样保留。
+func ensureGitignore(root string, out io.Writer) error {
+	path := filepath.Join(root, ".gitignore")
+	data, err := os.ReadFile(path)
+	const perm fs.FileMode = 0o644
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if err := os.WriteFile(path, []byte("dev_temp/\n"), perm); err != nil {
+			return fmt.Errorf("创建 .gitignore: %w", err)
+		}
+		fmt.Fprintln(out, "[OK] 已创建: .gitignore（含 dev_temp/ 规则）")
+	case err != nil:
+		return fmt.Errorf("读取 .gitignore: %w", err)
+	case gitutil.GitignoreHas(data, "dev_temp"):
+		fmt.Fprintln(out, "[INFO] .gitignore 已含 dev_temp 忽略规则，跳过")
+	default:
+		nl := []byte("\n")
+		if bytes.Contains(data, []byte("\r\n")) {
+			nl = []byte("\r\n")
+		}
+		next := append([]byte{}, data...)
+		if len(next) > 0 && next[len(next)-1] != '\n' {
+			next = append(next, nl...)
+		}
+		next = append(next, "dev_temp/"...)
+		next = append(next, nl...)
+		mode := perm
+		if info, statErr := os.Stat(path); statErr == nil {
+			mode = info.Mode().Perm()
+		}
+		if err := os.WriteFile(path, next, mode); err != nil {
+			return fmt.Errorf("追加 .gitignore: %w", err)
+		}
+		fmt.Fprintln(out, "[OK] 已追加 dev_temp/ 规则: .gitignore")
+	}
+	return nil
+}
