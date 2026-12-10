@@ -23,7 +23,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -31,8 +31,10 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   exdevai [--root <dir>] <子命令> [参数]
 
 子命令:
-  init [--hooks] [--activate-hooks] [--force]
-        在仓库根幂等初始化治理脚手架（exdevai.toml / handoffs / .gitattributes / Git Hooks）
+  init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]
+        在仓库根幂等初始化治理脚手架（exdevai.toml / handoffs / .gitattributes / Git Hooks）；
+        --skill 随仓写入 .agents/skills/exdevai/SKILL.md，--agents 生成极简 AGENTS.md 骨架，
+        --all 等价于 --hooks --skill --agents（激活钩子仍需显式 --activate-hooks）
   check [--no-strict-size]
         执行 5 项机械治理检查（工单格式、验收矩阵、写锁不相交、AGENTS.md 上限、dev_temp 守卫）；
         勾选 guards.rules 后追加第 6 项内置局部硬约束
@@ -69,7 +71,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 `
 
 var commandUsage = map[string]string{
-	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--force]",
+	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]",
 	"check":   "用法: exdevai check [--no-strict-size]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target>（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
@@ -324,7 +326,9 @@ func boolCode(ok bool) int {
 
 func (c *cli) cmdInit(args []string) int {
 	values, positional, err := parseOptions(commandUsage["init"], args, []option{
-		{name: "hooks", boolean: true}, {name: "activate-hooks", boolean: true}, {name: "force", boolean: true},
+		{name: "hooks", boolean: true}, {name: "activate-hooks", boolean: true},
+		{name: "skill", boolean: true}, {name: "agents", boolean: true}, {name: "all", boolean: true},
+		{name: "force", boolean: true},
 	})
 	if err != nil {
 		return cliError(c.stderr, err)
@@ -332,9 +336,13 @@ func (c *cli) cmdInit(args []string) int {
 	if len(positional) > 0 {
 		return cliError(c.stderr, fmt.Errorf("init 不接受位置参数 %q（%s）", positional[0], commandUsage["init"]))
 	}
+	// --all 等价于 --hooks --skill --agents；不隐含 --activate-hooks，改动 git config 必须显式要求
+	all := flagOn(values, "all")
 	opt := templates.InitOptions{
-		Hooks:         flagOn(values, "hooks") || flagOn(values, "activate-hooks"),
+		Hooks:         flagOn(values, "hooks") || flagOn(values, "activate-hooks") || all,
 		ActivateHooks: flagOn(values, "activate-hooks"),
+		Skill:         flagOn(values, "skill") || all,
+		Agents:        flagOn(values, "agents") || all,
 		Force:         flagOn(values, "force"),
 	}
 	if err := templates.Init(c.root, opt, c.stdout); err != nil {

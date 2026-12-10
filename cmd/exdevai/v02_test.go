@@ -314,7 +314,7 @@ func TestRulesListCLI(t *testing.T) {
 func TestSkillCLI(t *testing.T) {
 	home := isolateHome(t)
 	// print：与内置 SKILL.md 逐字节一致
-	if code, out, errOut := execCLI("", "skill", "print"); code != 0 || out != string(templates.Skill()) || errOut != "" {
+	if code, out, errOut := execCLI("", "skill", "print"); code != 0 || out != string(templates.SkillMD()) || errOut != "" {
 		t.Errorf("skill print = (%d, %q, %q)", code, out, errOut)
 	}
 	// 默认安装到 <HOME>/.agents/skills/exdevai（这里是被 t.TempDir() 替换的假 HOME）
@@ -322,7 +322,7 @@ func TestSkillCLI(t *testing.T) {
 	if code, out, _ := execCLI("", "skill", "install"); code != 0 || out != "[OK] 已安装 Skill: "+target+"\n" {
 		t.Errorf("skill install = (%d, %q)", code, out)
 	}
-	if data, err := os.ReadFile(target); err != nil || string(data) != string(templates.Skill()) {
+	if data, err := os.ReadFile(target); err != nil || string(data) != string(templates.SkillMD()) {
 		t.Errorf("安装内容应与内置 SKILL.md 一致: %v", err)
 	}
 	// 幂等：已存在时跳过且不改写；--force 才覆盖
@@ -339,7 +339,7 @@ func TestSkillCLI(t *testing.T) {
 	if code, out, _ := execCLI("", "skill", "install", "--force"); code != 0 || out != "[OK] 已覆盖: "+target+"\n" {
 		t.Errorf("--force = (%d, %q)", code, out)
 	}
-	if data, _ := os.ReadFile(target); string(data) != string(templates.Skill()) {
+	if data, _ := os.ReadFile(target); string(data) != string(templates.SkillMD()) {
 		t.Error("--force 后应恢复为内置内容")
 	}
 	// 自定义目录（--dir <path> 与 --dir=<path> 两种写法）

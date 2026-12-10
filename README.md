@@ -2,30 +2,38 @@
 
 跨平台多 AI 工程协作与治理 CLI（单静态 Go 二进制，零外部依赖）：把软性的文字协作规则编译成**退出码级的机械硬约束**——`AGENTS.md` 尺寸上限、工单写锁白名单、禁 `git push`、禁 `/tmp` 持久写入、跨平台验收一致性、按需勾选的内置静态规则；并自带**个人填坑库**与**官方 Skill**。
 
-## 安装
+## 30 秒上手
 
 ```sh
-go install github.com/guohub8080/exdevai/cmd/exdevai@latest   # Go 1.23+
-# 交叉编译（仅标准库，离线秒编）：
-GOOS=linux   GOARCH=amd64 go build -o exdevai-linux  ./cmd/exdevai
-GOOS=windows GOARCH=amd64 go build -o exdevai.exe    ./cmd/exdevai
-GOOS=darwin  GOARCH=arm64 go build -o exdevai-darwin ./cmd/exdevai
+# 1. 装二进制（Go 1.23+，仅标准库，离线秒编）
+go install github.com/guohub8080/exdevai/cmd/exdevai@latest
+
+# 2. 装 Skill：让 AI 助手认识 exdevai（二选一）
+exdevai skill install                  # 全局：~/.agents/skills/exdevai/SKILL.md
+npx skills add -g guohub8080/exdevai  # 也可以用外部安装器全局安装（去掉 -g 只装进当前项目；免交互加 -y）
+
+# 3. 任意项目接入：脚手架 + 项目级 Skill + AGENTS.md 骨架 + Git Hooks
+cd your-repo && exdevai init --all --activate-hooks
+# 提交脚手架：全新仓库必须先有首个提交，handoff new 才能取到 HEAD 作为工单的 base_commit
+git add exdevai.toml handoffs .gitattributes .gitignore .agents AGENTS.md .githooks && git commit -m "chore: 接入 exdevai"
+exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 ```
 
-## 接入已有项目
+`init` 生成 `exdevai.toml`（未写的键使用内置默认值）、`handoffs/`（工单协议与模板）、`.gitattributes`、`.githooks/`、项目级 Skill 与 `AGENTS.md` 骨架，并在 `.gitignore` 追加 `dev_temp/`；已存在的文件一律跳过，绝不覆盖。老仓库的工作区若有其他未提交改动，提交脚手架时只 `git add` 上面列出的路径。其他平台自行交叉编译：`GOOS=windows GOARCH=amd64 go build -o exdevai.exe ./cmd/exdevai`（`linux/amd64`、`darwin/arm64` 同理）。CI 在 ubuntu / macos / windows 三端运行 `go vet`、`go test` 与 `exdevai check`（[.github/workflows/ci.yml](.github/workflows/ci.yml)）；开源协议 [MIT](LICENSE)。
 
-```sh
-cd your-repo
-exdevai init --hooks --activate-hooks   # 幂等：已存在的文件一律跳过，绝不覆盖
-exdevai handoff new core-001-login --owner go-worker --platforms macos,windows --write "src/**,cmd/**"
-exdevai handoff status
-```
+## AI 如何自动发现并学会 exdevai（三层，层层兜底）
 
-`init` 生成 `exdevai.toml`（约 20 行；未写的键使用内置默认值）、`handoffs/`（工单协议与模板）、`.gitattributes`，并在 `.gitignore` 追加 `dev_temp/`。
+| 层 | 载体 | 何时起作用 |
+|---|---|---|
+| **本机全局 Skill** | `~/.agents/skills/exdevai/SKILL.md`（`exdevai skill install`） | 在任何项目里打开 AI 助手，它都知道何时调用 `handoff` / `scope` / `check` / `verify` 与 `knowledgebase` |
+| **随仓分发** | `.agents/skills/exdevai/SKILL.md` + 根 `AGENTS.md`（`exdevai init --all` 写入，随 Git 提交） | 仓库被克隆到陌生机器：AI 打开即可读到项目宪法与 Skill，不依赖本机是否装过 |
+| **硬兜底** | `.githooks/pre-commit` / `pre-push` 与 Agent `PreToolUse` | AI 没读说明也无妨：越界写入与 `git push` 被物理拦截 |
+
+内置 `SKILL.md`（≤ 60 行）由 `exdevai skill print` 原样输出；它与仓库对外的 `skills/exdevai/SKILL.md` 由单元测试保证逐字节一致。
 
 ## Git Hooks
 
-`init --hooks` 生成 `.githooks/pre-commit`（治理检查 + 暂存区写锁校验）与 `.githooks/pre-push`（拦断 AI 误推）；`--activate-hooks` 等价于 `git config core.hooksPath .githooks`。人类推送：`EXDEVAI_ALLOW_PUSH=1 git push`。
+`init --hooks` 生成 `.githooks/pre-commit`（治理检查 + 暂存区写锁校验）与 `.githooks/pre-push`（拦断 AI 误推）；`--activate-hooks` 等价于 `git config core.hooksPath .githooks`。老项目接入时建议先跑一次 `exdevai check` 再激活：已有的 `AGENTS.md` 若超出 `exdevai.toml` 中 `[agents]` 的上限，激活后每次提交都会被拦下（瘦身宪法或调大上限后再提交）。人类推送：`EXDEVAI_ALLOW_PUSH=1 git push`。
 
 ## Agent PreToolUse Hook
 
@@ -53,7 +61,7 @@ exdevai handoff status
 
 | 命令 | 作用 |
 |---|---|
-| `exdevai init [--hooks] [--activate-hooks] [--force]` | 在仓库根幂等初始化治理脚手架与 Git Hooks |
+| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`） |
 | `exdevai check [--no-strict-size]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束 |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
 | `exdevai verify <target>` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤：首行打印 `[env] os=<GOOS>/<GOARCH> git=<sha>`，原样透传输出与真实退出码 |
@@ -91,14 +99,6 @@ exdevai knowledgebase show macos-node-watcher-case           # 打印全文；--
 exdevai knowledgebase add --title "…" --tags "go,windows" --body "现象 / 根因 / 避坑做法"   # 默认进 inbox/ 待人工审阅
 exdevai knowledgebase inbox list | approve <id> | reject <id>                              # 审阅：入库或删除
 # add 的 id 只允许 [a-z0-9_-]（杜绝路径穿越），省略时由标题生成 kebab-case（纯中文标题退回时间戳）；重名 exit 2
-```
-
-## 内置 Skill
-
-```sh
-exdevai skill print                                            # 输出内置 SKILL.md（≤ 60 行：教 AI 何时调用各命令、如何按需查阅与投递 knowledgebase）
-exdevai skill install                                          # 安装到 ~/.agents/skills/exdevai/SKILL.md，已存在则跳过
-exdevai skill install --dir .claude/skills/exdevai --force     # 自定义目录并覆盖
 ```
 
 ## 退出码

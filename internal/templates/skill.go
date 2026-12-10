@@ -13,8 +13,8 @@ import (
 // SkillFileName 是内置 Skill 在安装目录内的固定文件名。
 const SkillFileName = "SKILL.md"
 
-// Skill 返回内置的官方 Skill（assets/skill/SKILL.md）。
-func Skill() []byte { return asset("skill/SKILL.md") }
+// SkillMD 返回内置的官方 SKILL.md（assets/skill/SKILL.md）；仓库对外的 skills/exdevai/SKILL.md 必须与它逐字节一致。
+func SkillMD() []byte { return asset("skill/SKILL.md") }
 
 // DefaultSkillDir 返回默认安装目录 <home>/.agents/skills/exdevai。
 // 取用户主目录的方式由调用方注入，测试用假实现替代，绝不触碰宿主 HOME。
@@ -46,7 +46,7 @@ func SkillInstall(dir string, force bool, out io.Writer) (skipped bool, err erro
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false, fmt.Errorf("创建目录: %w", err)
 	}
-	if err := os.WriteFile(target, Skill(), 0o644); err != nil {
+	if err := os.WriteFile(target, SkillMD(), 0o644); err != nil {
 		return false, fmt.Errorf("写入 %s: %w", target, err)
 	}
 	if existed {

@@ -73,6 +73,9 @@ func TestUndefinedTargetListsAvailable(t *testing.T) {
 }
 
 func TestEnvStampAndSteps(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写；Windows 上 verify 走 cmd /C，参数拆分见 TestSplitWindowsArgs")
+	}
 	repo := gitutiltest.NewRepo(t)
 	repo.Write(t, "a.txt", "a\n")
 	head := repo.Commit(t, "init", "a.txt")
@@ -114,6 +117,9 @@ steps = [
 }
 
 func TestStepFailureStopsAndPropagatesCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写；Windows 上 verify 走 cmd /C，参数拆分见 TestSplitWindowsArgs")
+	}
 	repo := gitutiltest.NewRepo(t)
 	repo.Write(t, "a.txt", "a\n")
 	repo.Commit(t, "init", "a.txt")

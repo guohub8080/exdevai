@@ -55,7 +55,7 @@ func (c *cli) cmdSkill(args []string) int {
 		} else if len(positional) > 0 {
 			return cliError(c.stderr, fmt.Errorf("skill print 不接受参数 %q（%s）", positional[0], skillPrintUsage))
 		}
-		if _, err := c.stdout.Write(templates.Skill()); err != nil {
+		if _, err := c.stdout.Write(templates.SkillMD()); err != nil {
 			return cliError(c.stderr, err)
 		}
 		return 0

@@ -22,8 +22,17 @@ var embedded embed.FS
 type InitOptions struct {
 	Hooks         bool // 生成 .githooks/pre-commit 与 .githooks/pre-push（0755）
 	ActivateHooks bool // 同时写入 git config core.hooksPath .githooks（隐含 Hooks）
+	Skill         bool // 把内置 SKILL.md 随仓写入 .agents/skills/exdevai/SKILL.md
+	Agents        bool // 在仓库根生成极简 AGENTS.md 骨架
 	Force         bool // 覆盖已存在的脚手架文件
 }
+
+const (
+	// SkillRel 是项目级 Skill 在目标仓库内的相对路径：克隆该仓库的 AI 打开即可发现。
+	SkillRel = ".agents/skills/exdevai/" + SkillFileName
+	// AgentsFile 是 AGENTS.md 骨架在目标仓库根的文件名。
+	AgentsFile = "AGENTS.md"
+)
 
 // TOML 返回内置的 exdevai.toml 模板。
 func TOML() []byte { return asset("exdevai.toml") }
@@ -36,6 +45,10 @@ func HandoffREADME() []byte { return asset("handoffs/README.md") }
 
 // HandoffTemplate 返回内置的 handoffs/TEMPLATE.md（新工单的母版）。
 func HandoffTemplate() []byte { return asset("handoffs/TEMPLATE.md") }
+
+// AgentsMD 返回内置的极简通用 AGENTS.md 骨架（assets/AGENTS.md，≤ 45 行），
+// 供新项目冷启动；已有的项目宪法不会被它覆盖。
+func AgentsMD() []byte { return asset("AGENTS.md") }
 
 // PreCommit / PrePush 返回内置 Git Hook 脚本。
 func PreCommit() []byte { return asset("githooks/pre-commit") }
@@ -69,6 +82,12 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 		{"handoffs/active/.gitkeep", nil, 0o644},
 		{"handoffs/archive/.gitkeep", nil, 0o644},
 		{".gitattributes", Gitattributes(), 0o644},
+	}
+	if opt.Skill {
+		files = append(files, scaffold{SkillRel, SkillMD(), 0o644})
+	}
+	if opt.Agents {
+		files = append(files, scaffold{AgentsFile, AgentsMD(), 0o644})
 	}
 	if opt.Hooks {
 		files = append(files,

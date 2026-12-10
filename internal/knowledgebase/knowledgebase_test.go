@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -160,8 +161,11 @@ func TestAddDefaultsToInboxAndWritesSpecFormat(t *testing.T) {
 	if want := "| macos-node-watcher-case | macOS 本地 Node 文件监听踩大小写不敏感坑 | local, macos, node |"; !strings.Contains(out.String(), want) {
 		t.Errorf("收件箱列表应含提案:\n%s", out.String())
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
-		t.Errorf("经验卡权限应为 0644: (%v, %v)", info, err)
+	// 权限位仅在类 Unix 平台有意义（Windows 上可写文件恒报 0666）
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+			t.Errorf("经验卡权限应为 0644: (%v, %v)", info, err)
+		}
 	}
 }
 

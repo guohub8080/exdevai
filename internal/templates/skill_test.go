@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,7 +16,7 @@ import (
 
 // 内置 Skill 必须精简（≤ 60 行）、带合法 frontmatter，并覆盖规格要求的全部调用指引。
 func TestSkillAsset(t *testing.T) {
-	data := Skill()
+	data := SkillMD()
 	if len(data) == 0 {
 		t.Fatal("内置 SKILL.md 为空")
 	}
@@ -93,14 +94,17 @@ func TestSkillInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("应创建 %s: %v", SkillFileName, err)
 	}
-	if !bytes.Equal(data, Skill()) {
+	if !bytes.Equal(data, SkillMD()) {
 		t.Error("安装的 SKILL.md 应与内置内容逐字节一致")
 	}
 	if want := "[OK] 已安装 Skill: " + target + "\n"; out.String() != want {
 		t.Errorf("输出不符: %q", out.String())
 	}
-	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o644 {
-		t.Errorf("SKILL.md 权限应为 0644: (%v, %v)", info, err)
+	// 权限位仅在类 Unix 平台有意义（Windows 上可写文件恒报 0666）
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o644 {
+			t.Errorf("SKILL.md 权限应为 0644: (%v, %v)", info, err)
+		}
 	}
 
 	// 幂等：已存在且未传 force 时跳过，不改写用户可能已经改过的文件
@@ -126,7 +130,7 @@ func TestSkillInstall(t *testing.T) {
 	if err != nil || skipped {
 		t.Fatalf("--force 覆盖: (%v, %v)", skipped, err)
 	}
-	if data, _ := os.ReadFile(target); !bytes.Equal(data, Skill()) {
+	if data, _ := os.ReadFile(target); !bytes.Equal(data, SkillMD()) {
 		t.Error("--force 后应与内置内容一致")
 	}
 	if want := "[OK] 已覆盖: " + target + "\n"; out.String() != want {
@@ -138,7 +142,7 @@ func TestSkillInstall(t *testing.T) {
 	if _, err := SkillInstall(custom2, false, io.Discard); err != nil {
 		t.Fatalf("安装到自定义目录: %v", err)
 	}
-	if data, err := os.ReadFile(filepath.Join(custom2, SkillFileName)); err != nil || !bytes.Equal(data, Skill()) {
+	if data, err := os.ReadFile(filepath.Join(custom2, SkillFileName)); err != nil || !bytes.Equal(data, SkillMD()) {
 		t.Errorf("自定义目录安装不符: %v", err)
 	}
 	blocked := filepath.Join(root, "blocked")
@@ -160,5 +164,37 @@ func TestSkillInstall(t *testing.T) {
 	}
 	if len(files) != 2 {
 		t.Errorf("应恰好安装两个文件，实际: %v", files)
+	}
+}
+
+// 对外发布的 skills/exdevai/SKILL.md 供 `npx skills add` 等外部安装器直接发现，
+// 必须与内置 SKILL.md 逐字节一致，防止两份说明各自漂移；该目录只放纯 Markdown，
+// 因为安装器会把整个目录复制进用户的 ~/.agents/skills/。
+func TestEmbeddedSkillMatchesPublishedSkill(t *testing.T) {
+	if _, err := os.Stat(filepath.Join("..", "..", "go.mod")); err != nil {
+		t.Skipf("不在仓库检出内运行，跳过: %v", err)
+	}
+	dir := filepath.Join("..", "..", "skills", "exdevai")
+	published, err := os.ReadFile(filepath.Join(dir, SkillFileName))
+	if err != nil {
+		t.Fatalf("读取对外发布的 skills/exdevai/%s 失败: %v", SkillFileName, err)
+	}
+	embedded := SkillMD()
+	if !bytes.Equal(published, embedded) {
+		t.Errorf("skills/exdevai/SKILL.md 与内置 SKILL.md 不一致（对外 %d 字节 / %d 行，内置 %d 字节 / %d 行）；"+
+			"请执行 cp internal/templates/assets/skill/SKILL.md skills/exdevai/SKILL.md 同步",
+			len(published), bytes.Count(published, []byte("\n")), len(embedded), bytes.Count(embedded, []byte("\n")))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatalf("skills/exdevai/ 不应为空")
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() || strings.ToLower(filepath.Ext(e.Name())) != ".md" {
+			t.Errorf("skills/exdevai/ 内只能放纯 Markdown 文件（安装器会整目录复制），发现: %s", e.Name())
+		}
 	}
 }
