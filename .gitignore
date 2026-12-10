@@ -1,0 +1,12 @@
+# 本地临时草稿与运行时区（绝不入 Git）
+dev_temp/
+
+# 编译产物
+/exdevai
+/exdevai.exe
+/bin/
+/dist/
+
+# 系统文件
+.DS_Store
+Thumbs.db

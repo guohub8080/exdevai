@@ -1,0 +1,28 @@
+# exdevai 自举配置（dogfooding）
+
+[agents]
+root_max_lines = 180
+root_max_bytes = 16384
+sub_max_lines = 100
+sub_max_bytes = 8192
+
+[guards]
+require_dev_temp_ignore = true
+block_ai_push = true
+block_tmp_paths = true
+
+[verify.go]
+steps = [
+  { cmd = "go vet ./..." },
+  { cmd = "go test -count=1 ./..." },
+]
+
+[verify.docs]
+steps = [
+  { cmd = "go run ./cmd/exdevai check" },
+]
+
+[verify.cross]
+steps = [
+  { cmd = "go build ./cmd/exdevai" },
+]
