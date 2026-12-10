@@ -82,11 +82,14 @@ steps = [
   - `2`：用法错误 / 配置解析错误 / 文件缺失 / 无效 Git 引用 / **`hook agent-guard` 拦截**（对齐 Claude Code / Antigravity `PreToolUse` 规范：exit 2 拦截工具并将 stderr 反馈给模型）。
 - **输出前缀**：单行清晰前缀 `[OK]` / `[INFO]` / `[FAIL]` / `[ERROR]` / `[BLOCKED]`。
 
-### 1. `exdevai init [--hooks] [--force]`
+### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]`
 - 在仓库根幂等初始化：`exdevai.toml`、`handoffs/README.md`、`handoffs/TEMPLATE.md`、`handoffs/active/.gitkeep`、`handoffs/archive/.gitkeep`、`.gitattributes`（`* text=auto eol=lf`，`.bat/.cmd/.ps1` 用 `crlf`）。
 - 若文件已存在且未传 `--force`：**跳过并打印 `[INFO] 已存在，跳过: <path>`，绝不静默覆盖已有文件**。
 - 检查 `.gitignore`：若尚无 `dev_temp/` 行则追加一行 `dev_temp/`。
-- 传入 `--hooks` 时：生成 `.githooks/pre-commit` 与 `.githooks/pre-push`（带可执行位 `0755`，内容调用 `exdevai hook pre-commit` / `exdevai hook pre-push`），并提示执行 `git config core.hooksPath .githooks`（或提供 `--activate-hooks` 直接写入本仓 git config）。
+- 传入 `--hooks` 时：生成 `.githooks/pre-commit` 与 `.githooks/pre-push`（带可执行位 `0755`，内容调用 `exdevai hook pre-commit` / `exdevai hook pre-push`），并提示执行 `git config core.hooksPath .githooks`（传入 `--activate-hooks` 时直接写入本仓 git config）。
+- 传入 `--skill` 时：将内置官方 `SKILL.md` 幂等写入目标仓库的 `.agents/skills/exdevai/SKILL.md`，让克隆该仓库的陌生机器 / AI 打开即可发现并学会使用 `exdevai`。
+- 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤50 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动。
+- 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
 
 ### 2. `exdevai check [--no-strict-size]`
 依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
@@ -156,8 +159,9 @@ steps = [
 ### 8. `exdevai rules list`
 - 可在任意目录运行；打印全部内置局部硬约束 `name | description`，位于可读配置的仓库内时附当前已勾选条数。
 
-### 9. `exdevai skill <print|install>`
+### 9. `exdevai skill <print|install>` 与 GitHub 标准 Skill 分发
 - 可在任意目录运行；内置 ≤60 行 `SKILL.md`（`//go:embed`）；`print` 原样输出，`install [--dir <path>] [--force]` 默认幂等安装至 `~/.agents/skills/exdevai/SKILL.md`。
+- 仓库标准对外路径 `skills/exdevai/SKILL.md`（供 `npx skills add guohub8080/exdevai` 等外部 Skill 安装器直接发现）必须与 `internal/templates/assets/skill/SKILL.md` 保持逐字节一致，由单元测试机械守卫。
 
 ---
 
