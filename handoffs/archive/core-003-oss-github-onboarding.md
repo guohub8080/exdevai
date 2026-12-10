@@ -1,6 +1,6 @@
 ---
 id: core-003-oss-github-onboarding
-status: READY_FOR_REVIEW
+status: CLOSED
 owner: go-worker
 base_commit: 7acc548
 platforms_required:

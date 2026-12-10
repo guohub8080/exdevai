@@ -88,7 +88,7 @@ steps = [
 - 检查 `.gitignore`：若尚无 `dev_temp/` 行则追加一行 `dev_temp/`。
 - 传入 `--hooks` 时：生成 `.githooks/pre-commit` 与 `.githooks/pre-push`（带可执行位 `0755`，内容调用 `exdevai hook pre-commit` / `exdevai hook pre-push`），并提示执行 `git config core.hooksPath .githooks`（传入 `--activate-hooks` 时直接写入本仓 git config）。
 - 传入 `--skill` 时：将内置官方 `SKILL.md` 幂等写入目标仓库的 `.agents/skills/exdevai/SKILL.md`，让克隆该仓库的陌生机器 / AI 打开即可发现并学会使用 `exdevai`。
-- 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤50 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动。
+- 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤45 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动（同时受本仓 `check` 子目录上限约束）。
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
 
 ### 2. `exdevai check [--no-strict-size]`
@@ -137,7 +137,7 @@ steps = [
 ### 6. `exdevai hook <pre-commit|pre-push|agent-guard>`
 - `hook pre-commit`：
   1. 运行 `exdevai check`（不通过直接 `exit 1`）；
-  2. 检查是否存在唯一 `IN_PROGRESS` 活跃工单（或 `EXDEVAI_TICKET` 环境变量指定的工单）；若存在，仅校验**已暂存文件**（`git diff --cached --name-only -z --no-renames`）是否全部落在 `writable_paths`（+ 工单自身）内，越界则打印 `[BLOCKED]` 并 `exit 1`！
+  2. 检查是否存在唯一 `IN_PROGRESS` 活跃工单（或 `EXDEVAI_TICKET` 环境变量指定的工单）；若存在，仅校验**已暂存文件**（`git diff --cached --name-only -z --no-renames`）是否全部落在 `writable_paths`（+ 工单自身）内，越界则打印 `[BLOCKED]` 并 `exit 1`！（注：`check` 第 3 项对 `OPEN`/`IN_PROGRESS`/`PARTIAL_VERIFIED` 均做写锁不相交检查以防发单撞车，而 `pre-commit` 仅在工单进入 `IN_PROGRESS` 后锁暂存区，允许 Planner 在仅有 `OPEN` 单时做非施工提交。）
 - `hook pre-push`：
   - 当 `guards.block_ai_push == true` 且环境变量 `EXDEVAI_ALLOW_PUSH != "1"` 时，向 stderr 打印 `[BLOCKED] 禁止 AI 执行 git push（人类推送请设置 EXDEVAI_ALLOW_PUSH=1 或加 --no-verify）` 并 `exit 1`；否则 `exit 0`。
 - `hook agent-guard`（面向 AI Agent `PreToolUse`）：
@@ -161,12 +161,12 @@ steps = [
 
 ### 9. `exdevai skill <print|install>` 与 GitHub 标准 Skill 分发
 - 可在任意目录运行；内置 ≤60 行 `SKILL.md`（`//go:embed`）；`print` 原样输出，`install [--dir <path>] [--force]` 默认幂等安装至 `~/.agents/skills/exdevai/SKILL.md`。
-- 仓库标准对外路径 `skills/exdevai/SKILL.md`（供 `npx skills add guohub8080/exdevai` 等外部 Skill 安装器直接发现）必须与 `internal/templates/assets/skill/SKILL.md` 保持逐字节一致，由单元测试机械守卫。
+- 仓库标准对外路径 `skills/exdevai/SKILL.md`（供 `npx skills add -g guohub8080/exdevai` 全局安装或去掉 `-g` 项目级安装，免交互加 `-y`）必须与 `internal/templates/assets/skill/SKILL.md` 保持逐字节一致，由单元测试机械守卫。
 
 ---
 
 ## 五、质量与测试红线
 
-1. **全包单元测试**：所有 `internal/*` 与 `cmd/exdevai` 必须各有完备 `*_test.go`，所有涉及 Git / 知识库 / Skill 安装的测试一律隔离在 `t.TempDir()` 与假 `HOME` 中执行（零污染主仓库与宿主目录）。
+1. **全包单元测试**：所有 `internal/*` 与 `cmd/exdevai` 必须各有完备 `*_test.go`，所有涉及 Git / 知识库 / Skill 安装的测试一律隔离在 `t.TempDir()` 与假 `HOME` 中执行（零污染主仓库与宿主目录）；POSIX 权限位断言与依赖 POSIX shell 语法的步骤测试在 Windows 上显式跳过。
 2. **跨平台必测用例**：Windows 风格 `\` 路径归一化、CRLF 文件字节计数不误报、`*` 不跨 `/` 与 `**/` 零段匹配、多工单写锁重叠判定、`PARTIAL_VERIFIED` vs `READY_FOR_REVIEW` 不同 SHA 拦截、`hook pre-commit` 暂存区越界拦截、`hook agent-guard` JSON 输入拦截与放行。
-3. **交叉编译验证**：每次交付必须在 macOS 上通过 `GOOS=windows GOARCH=amd64 go build` 与 `GOOS=linux GOARCH=amd64 go build` 零错误编出二进制（输出到 `dev_temp/` 后测完可删）。
+3. **CI 与交叉编译验证**：GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-latest` / `macos-latest` / `windows-latest` 三端跑 `go vet`、`go test -count=1 ./...` 与 `exdevai check`（`main` 上无活跃工单故 CI 不跑 `scope`）；本地交付另在 macOS 跑 `GOOS=windows GOARCH=amd64` 与 `GOOS=linux GOARCH=amd64` 交叉编译验证。
