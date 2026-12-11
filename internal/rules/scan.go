@@ -31,6 +31,9 @@ func check(name, root string, files []string) ([]Finding, error) {
 	case "rust-no-unwrap":
 		return checkRustUnwrap(root, files)
 	}
+	if isTSRule(name) {
+		return checkTS(name, root, files)
+	}
 	return nil, fmt.Errorf("未知规则名 %q（合法规则见 exdevai rules list）", name)
 }
 

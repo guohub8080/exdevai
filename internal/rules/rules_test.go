@@ -54,7 +54,7 @@ func failLocations(out string) []string {
 }
 
 func TestRegistry(t *testing.T) {
-	want := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap"}
+	want := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import"}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Names() = %v, 期望 %v", got, want)
 	}

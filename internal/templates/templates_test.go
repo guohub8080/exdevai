@@ -2,6 +2,8 @@ package templates
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -98,8 +100,10 @@ func TestInitGitignoreAppend(t *testing.T) {
 		if string(data) != c.want {
 			t.Errorf("%s: .gitignore = %q, 期望 %q", name, data, c.want)
 		}
-		if info, _ := os.Stat(filepath.Join(root, ".gitignore")); info.Mode().Perm() != 0o600 {
-			t.Errorf("%s: 追加规则不应改动 .gitignore 权限: %v", name, info.Mode().Perm())
+		if runtime.GOOS != "windows" { // Windows 上可写文件恒报 0666，没有 Unix 权限位
+			if info, _ := os.Stat(filepath.Join(root, ".gitignore")); info.Mode().Perm() != 0o600 {
+				t.Errorf("%s: 追加规则不应改动 .gitignore 权限: %v", name, info.Mode().Perm())
+			}
 		}
 	}
 }
@@ -212,5 +216,208 @@ func TestInitFailsWhenPathIsDirectory(t *testing.T) {
 	var out bytes.Buffer
 	if err := Init(root, InitOptions{Force: true}, &out); err == nil {
 		t.Error("脚手架路径被目录占用时应报错")
+	}
+}
+
+// 内置 AGENTS.md 骨架：不超过 45 行、LF 行尾，覆盖核心红线、工单协议与 exdevai 各入口。
+func TestAgentsMDTemplate(t *testing.T) {
+	data := AgentsMD()
+	text := string(data)
+	n := bytes.Count(data, []byte("\n"))
+	if n == 0 || n > 45 || n != len(strings.Split(strings.TrimSuffix(text, "\n"), "\n")) {
+		t.Errorf("AGENTS.md 骨架行数超限（≤ 45）或末尾缺少换行: %d 行\n%s", n, text)
+	}
+	if bytes.Contains(data, []byte("\r")) {
+		t.Error("AGENTS.md 骨架应统一 LF 行尾")
+	}
+	for _, want := range []string{
+		"严禁 `git push`", "`git add -A`", "dev_temp/", "writable_paths",
+		"`handoffs/` 工单区", "`ORDER`", "`RECEIPT`",
+		"exdevai handoff status", "exdevai check", "exdevai scope", "exdevai verify",
+		"exdevai knowledgebase index", "exdevai knowledgebase search", "exdevai knowledgebase add",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("AGENTS.md 骨架应包含 %q:\n%s", want, text)
+		}
+	}
+	// 骨架必须落在 check 的尺寸上限内：既满足根 AGENTS.md 的上限（180 行 / 16384 字节），
+	// 也满足本仓库把它当作子目录 AGENTS.md 时的子目录上限（100 行 / 8192 字节）
+	if size := len(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))); n > 100 || size > 8192 {
+		t.Errorf("AGENTS.md 骨架超出子目录上限: %d 行 / %d 字节", n, size)
+	}
+}
+
+// --skill：把内置 SKILL.md 随仓写入 .agents/skills/exdevai/；已存在时跳过，--force 才覆盖。
+func TestInitSkill(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, filepath.FromSlash(SkillRel))
+	if got := runInit(t, root, InitOptions{}); strings.Contains(got, SkillRel) {
+		t.Errorf("未传 --skill 不应写入项目级 Skill:\n%s", got)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("未传 --skill 不应创建 %s: %v", SkillRel, err)
+	}
+
+	got := runInit(t, root, InitOptions{Skill: true})
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("应创建 %s: %v", SkillRel, err)
+	}
+	if !bytes.Equal(data, SkillMD()) {
+		t.Error("项目级 Skill 应与内置 SKILL.md 逐字节一致")
+	}
+	if !strings.Contains(got, "[OK] 已创建: "+SkillRel+"\n") {
+		t.Errorf("输出不符:\n%s", got)
+	}
+
+	// 幂等：项目里已经定制过的 Skill 不被覆盖
+	custom := []byte("# 项目自己改过的 Skill\n")
+	if err := os.WriteFile(path, custom, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = runInit(t, root, InitOptions{Skill: true})
+	if !strings.Contains(got, "[INFO] 已存在，跳过: "+SkillRel+"\n") {
+		t.Errorf("已存在的 Skill 应跳过:\n%s", got)
+	}
+	if data, _ := os.ReadFile(path); !bytes.Equal(data, custom) {
+		t.Error("未传 --force 时不应覆盖已有的项目级 Skill")
+	}
+	got = runInit(t, root, InitOptions{Skill: true, Force: true})
+	if !strings.Contains(got, "[OK] 已覆盖: "+SkillRel+"\n") {
+		t.Errorf("--force 应覆盖:\n%s", got)
+	}
+	if data, _ := os.ReadFile(path); !bytes.Equal(data, SkillMD()) {
+		t.Error("--force 后应与内置内容一致")
+	}
+}
+
+// --agents：在仓库根生成极简 AGENTS.md 骨架；老项目已有的宪法绝不覆盖，--force 才覆盖。
+func TestInitAgents(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, AgentsFile)
+	runInit(t, root, InitOptions{})
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("未传 --agents 不应生成 AGENTS.md: %v", err)
+	}
+
+	got := runInit(t, root, InitOptions{Agents: true})
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, AgentsMD()) {
+		t.Fatalf("--agents 应生成内置骨架: %v", err)
+	}
+	if !strings.Contains(got, "[OK] 已创建: "+AgentsFile+"\n") {
+		t.Errorf("输出不符:\n%s", got)
+	}
+
+	// 老项目宪法：跳过且一字不改
+	const constitution = "# 老项目的宪法\n\n这里是不可以被脚手架覆盖的内容。\n"
+	if err := os.WriteFile(path, []byte(constitution), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = runInit(t, root, InitOptions{Agents: true, Skill: true})
+	if !strings.Contains(got, "[INFO] 已存在，跳过: "+AgentsFile+"\n") || strings.Contains(got, "已覆盖") {
+		t.Errorf("已有的 AGENTS.md 必须跳过而不是覆盖:\n%s", got)
+	}
+	if data, _ := os.ReadFile(path); string(data) != constitution {
+		t.Error("未传 --force 时老项目的 AGENTS.md 被改写了")
+	}
+	got = runInit(t, root, InitOptions{Agents: true, Force: true})
+	if !strings.Contains(got, "[OK] 已覆盖: "+AgentsFile+"\n") {
+		t.Errorf("--force 应覆盖 AGENTS.md:\n%s", got)
+	}
+	if data, _ := os.ReadFile(path); !bytes.Equal(data, AgentsMD()) {
+		t.Error("--force 后应与内置骨架一致")
+	}
+}
+
+// --skill / --agents 只落文件：不生成钩子，也不改动 git config（激活钩子必须显式 --activate-hooks）。
+func TestInitSkillAgentsDoNotTouchGitConfig(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	runInit(t, repo.Root, InitOptions{Skill: true, Agents: true})
+	if _, err := os.Stat(filepath.Join(repo.Root, ".githooks")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("--skill/--agents 不应生成 Git Hooks: %v", err)
+	}
+	if out, code := repo.Run(t, "config", "--get", "core.hooksPath"); code == 0 {
+		t.Errorf("--skill/--agents 不应改动 git config，core.hooksPath = %q", out)
+	}
+	// 与 --all 等价的集合同时开启：钩子、项目级 Skill、AGENTS.md 骨架齐备，git config 仍不动
+	runInit(t, repo.Root, InitOptions{Hooks: true, Skill: true, Agents: true})
+	for _, rel := range []string{".githooks/pre-commit", ".githooks/pre-push", SkillRel, AgentsFile} {
+		if _, err := os.Stat(filepath.Join(repo.Root, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("应生成 %s: %v", rel, err)
+		}
+	}
+	if out, code := repo.Run(t, "config", "--get", "core.hooksPath"); code == 0 {
+		t.Errorf("未传 --activate-hooks 时不应改动 git config，core.hooksPath = %q", out)
+	}
+}
+
+func TestInitPresetTS(t *testing.T) {
+	root := t.TempDir()
+	got := runInit(t, root, InitOptions{Preset: PresetTS})
+	for _, rel := range []string{"eslint.config.js", "exdevai.toml"} {
+		if !strings.Contains(got, "[OK] 已创建: "+rel) {
+			t.Errorf("输出应含已创建 %s:\n%s", rel, got)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(root, "exdevai.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		t.Fatalf("预设生成的 exdevai.toml 解析失败: %v\n%s", err, data)
+	}
+	if len(cfg.Guards.Rules) != len(tsRules) || cfg.Guards.Rules[0] != "ts-no-lodash" {
+		t.Errorf("Guards.Rules = %v", cfg.Guards.Rules)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "go,docs,ts" {
+		t.Errorf("targets = %q", got)
+	}
+	tgt, _ := cfg.Target("ts")
+	if len(tgt.Steps) != 2 || tgt.Steps[0].Cmd != "npx eslint ." || tgt.Steps[1].Cmd != "npx tsc --noEmit" {
+		t.Errorf("[verify.ts] steps = %+v", tgt.Steps)
+	}
+	eslint, _ := os.ReadFile(filepath.Join(root, "eslint.config.js"))
+	for _, want := range []string{"naming-convention", `"max-params": ["error", 1]`, "no-restricted-imports", "no-restricted-syntax", "es-toolkit"} {
+		if !strings.Contains(string(eslint), want) {
+			t.Errorf("eslint.config.js 缺少 %q", want)
+		}
+	}
+	if bytes.Contains(eslint, []byte("\r")) {
+		t.Error("eslint.config.js 应为 LF")
+	}
+}
+
+func TestInitPresetTSNeverOverwrites(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "exdevai.toml"), []byte("[guards]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "eslint.config.js"), []byte("// mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := runInit(t, root, InitOptions{Preset: PresetTS})
+	for _, want := range []string{"[INFO] 已存在，跳过: exdevai.toml", "[INFO] 已存在，跳过: eslint.config.js", "预设 ts 未改动已有 exdevai.toml", "[verify.ts]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("输出应含 %q:\n%s", want, got)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "eslint.config.js")); string(b) != "// mine\n" {
+		t.Errorf("已存在的 eslint.config.js 不得被覆盖: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "exdevai.toml")); string(b) != "[guards]\n" {
+		t.Errorf("已存在的 exdevai.toml 不得被改动: %q", b)
+	}
+}
+
+func TestInitUnknownPreset(t *testing.T) {
+	root := t.TempDir()
+	var out bytes.Buffer
+	if err := Init(root, InitOptions{Preset: "py"}, &out); err == nil || !strings.Contains(err.Error(), "未知预设") {
+		t.Errorf("未知预设应报错: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "exdevai.toml")); err == nil {
+		t.Error("未知预设不应写入任何文件")
 	}
 }
