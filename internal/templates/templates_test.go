@@ -385,9 +385,26 @@ func TestInitPresetTS(t *testing.T) {
 		t.Errorf("[verify.ts] steps = %+v", tgt.Steps)
 	}
 	eslint, _ := os.ReadFile(filepath.Join(root, "eslint.config.js"))
-	for _, want := range []string{"naming-convention", `"max-params": ["error", 1]`, "no-restricted-imports", "no-restricted-syntax", "es-toolkit"} {
+	for _, want := range []string{
+		"naming-convention", `"max-params": ["error", 1]`, "no-restricted-imports", "no-restricted-syntax", "es-toolkit",
+		"AssignmentExpression[right.type='Identifier'][right.name='undefined']",
+		"VariableDeclarator[init.type='Identifier'][init.name='undefined']",
+		"PropertyDefinition[value.type='Identifier'][value.name='undefined']",
+		"AssignmentPattern[right.type='Identifier'][right.name='undefined']",
+	} {
 		if !strings.Contains(string(eslint), want) {
 			t.Errorf("eslint.config.js 缺少 %q", want)
+		}
+	}
+	// 回归守卫：esquery 把缺失属性 stringify 为 'undefined'，绝不允许出现无 type='Identifier' 守卫的 [*.name='undefined']
+	for _, bad := range []string{
+		"AssignmentExpression[right.name='undefined']",
+		"VariableDeclarator[init.name='undefined']",
+		"PropertyDefinition[value.name='undefined']",
+		"AssignmentPattern[right.name='undefined']",
+	} {
+		if strings.Contains(string(eslint), bad) {
+			t.Errorf("eslint.config.js 不得包含会触发 esquery 误报的选择器 %q", bad)
 		}
 	}
 	if bytes.Contains(eslint, []byte("\r")) {
