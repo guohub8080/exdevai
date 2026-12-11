@@ -93,6 +93,7 @@ func (s Step) MatchesOS(goos string) bool {
 type VerifyTarget struct {
 	Name        string
 	Lock        string            // 可选跨进程资源互斥锁名（存 ~/.exdevai/locks/<name>.lock）
+	LockTimeout time.Duration     // 可选等锁超时（<=0 表示不限时；仅在配置 lock 时有效）
 	LowPriority bool              // 可选低优先级运行子进程，防止桌面 UI / GPU 卡死
 	Timeout     time.Duration     // 可选单步默认超时（<=0 表示不限时）
 	Env         map[string]string // 可选额外注入环境变量（覆盖同名继承变量）
@@ -764,6 +765,12 @@ func (c *Config) mapTarget(name string, t *table) error {
 				return t.errf(k, "[verify.%s].lock 含非法锁名 %q（须以小写字母或数字开头，仅含小写字母、数字、. _ -，最长 64 字符）", name, v.str)
 			}
 			target.Lock = v.str
+		case "lock_timeout":
+			var err error
+			target.LockTimeout, err = parseDuration(t, k, fmt.Sprintf("[verify.%s].lock_timeout", name))
+			if err != nil {
+				return err
+			}
 		case "low_priority":
 			var err error
 			target.LowPriority, err = t.boolField(k)
@@ -793,8 +800,11 @@ func (c *Config) mapTarget(name string, t *table) error {
 				}
 			}
 		default:
-			return t.errf(k, "未知配置键 [verify.%s].%s（支持 steps、lock、low_priority、timeout、env）", name, k)
+			return t.errf(k, "未知配置键 [verify.%s].%s（支持 steps、lock、lock_timeout、low_priority、timeout、env）", name, k)
 		}
+	}
+	if target.LockTimeout > 0 && target.Lock == "" {
+		return t.errf("lock_timeout", "[verify.%s].lock_timeout 仅在同时配置 lock 时有效", name)
 	}
 	c.Targets = append(c.Targets, target)
 	return nil

@@ -2,6 +2,7 @@ package verify
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -402,10 +403,10 @@ func TestVerifyLockSerializesConcurrentRuns(t *testing.T) {
 	repo.Write(t, "a.txt", "a\n")
 	repo.Commit(t, "init", "a.txt")
 
-	var firstOut bytes.Buffer
-	unlock, err := acquireLock("gpu", "holder", repo.Root, &firstOut)
-	if err != nil {
-		t.Fatalf("首次加锁失败: %v", err)
+	var firstOut, firstErr bytes.Buffer
+	unlock, lcode, err := acquireLock(context.Background(), 0, "gpu", "holder", repo.Root, &firstOut, &firstErr)
+	if err != nil || lcode != 0 {
+		t.Fatalf("首次加锁失败: (%d, %v)", lcode, err)
 	}
 	cfg := mustConfig(t, `
 [verify.gpu]
@@ -444,6 +445,107 @@ steps = [
 	for _, want := range []string{"[INFO] 等待资源锁 gpu（已被 pid=", "[INFO] 已获取资源锁 gpu"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("输出应含 %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestVerifyLockTimeoutAndCancel(t *testing.T) {
+	locksDir := t.TempDir()
+	t.Setenv(LocksDirEnv, locksDir)
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+
+	var holdOut, holdErr bytes.Buffer
+	unlock, lcode, err := acquireLock(context.Background(), 0, "busy", "holder", repo.Root, &holdOut, &holdErr)
+	if err != nil || lcode != 0 {
+		t.Fatalf("首次加锁失败: (%d, %v)", lcode, err)
+	}
+	defer unlock()
+
+	// 1) 等锁超时返回 124 并附带持锁者信息
+	cfg := mustConfig(t, `
+[verify.busy]
+lock = "busy"
+lock_timeout = "120ms"
+steps = [ { cmd = "echo never" } ]
+`)
+	var out, errBuf bytes.Buffer
+	code, err := Run(repo.Root, cfg, "busy", &out, &errBuf)
+	if err != nil || code != TimeoutExitCode {
+		t.Fatalf("等锁超时应返回 (%d, nil)，实际 (%d, %v)\nout:\n%s\nerr:\n%s", TimeoutExitCode, code, err, out.String(), errBuf.String())
+	}
+	for _, want := range []string{"[FAIL] 等待资源锁 busy 超时（limit=120ms", "当前持有者: pid="} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Errorf("stderr 应含 %q，实际:\n%s", want, errBuf.String())
+		}
+	}
+	if !strings.Contains(out.String(), "lock_timeout=120ms") {
+		t.Errorf("资源保护摘要应含 lock_timeout:\n%s", out.String())
+	}
+
+	// 2) 等锁期间被信号（ctx 取消）打断立即退出返回 1
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+	var cOut, cErr bytes.Buffer
+	code, err = runWithContext(ctx, repo.Root, cfg, "busy", runtime.GOOS, nil, &cOut, &cErr)
+	if err != nil || code != 1 {
+		t.Fatalf("等锁被中断应返回 (1, nil)，实际 (%d, %v)\nerr:\n%s", code, err, cErr.String())
+	}
+	if !strings.Contains(cErr.String(), "[FAIL] 等待资源锁 busy 被信号中断") {
+		t.Errorf("stderr 应标明等锁被信号中断:\n%s", cErr.String())
+	}
+}
+
+func TestVerifyRunExecReusesTargetGuards(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("使用 POSIX sh 命令验证参数与 env 注入")
+	}
+	locksDir := t.TempDir()
+	t.Setenv(LocksDirEnv, locksDir)
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "sub/marker.txt", "ok\n")
+	repo.Commit(t, "init", "sub/marker.txt")
+
+	cfg := mustConfig(t, `
+[verify.rust]
+lock = "rust-exec"
+lock_timeout = "2s"
+low_priority = true
+timeout = "5s"
+env = { EXDEVAI_EXEC_JOBS = "3" }
+steps = [
+  { cmd = "exit 99" },
+]
+`)
+	var out, errBuf bytes.Buffer
+	var code int
+	var err error
+	procOut, procErr := captureProcess(t, func() {
+		code, err = RunExec(repo.Root, cfg, "rust", "sub",
+			[]string{"sh", "-c", `printf '%s|%s|%s|%s\n' "$EXDEVAI_EXEC_JOBS" "$1" "$2" "$(pwd)"`, "--", "--nocapture", "a b"},
+			&out, &errBuf)
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("RunExec = (%d, %v)\nout:\n%s\nerr:\n%s", code, err, out.String(), errBuf.String())
+	}
+	wantSub := repo.Abs("sub")
+	if resolved, rerr := filepath.EvalSymlinks(wantSub); rerr == nil {
+		wantSub = resolved
+	}
+	if procErr != "" || procOut != "3|--nocapture|a b|"+wantSub+"\n" {
+		t.Errorf("RunExec 输出不符: procOut=%q procErr=%q wantSub=%q", procOut, procErr, wantSub)
+	}
+	for _, want := range []string{
+		"[INFO] 资源保护: lock=rust-exec, lock_timeout=2s, low_priority=true, timeout=5s, env=[EXDEVAI_EXEC_JOBS]",
+		"[INFO] 已获取资源锁 rust-exec",
+		"==> [1] OK (",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("RunExec 输出应含 %q:\n%s", want, out.String())
 		}
 	}
 }

@@ -555,4 +555,35 @@ steps = [ { cmd = "test \"$CARGO_BUILD_JOBS\" = 2" } ]
 	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "t"); code != 124 || !strings.Contains(errOut, "rc=timeout") {
 		t.Errorf("超时应返回 124 且标明 rc=timeout: (%d, %q)", code, errOut)
 	}
+
+	// lock_timeout 未配 lock 属于配置错误（exit 2）
+	repo.Write(t, "exdevai.toml", "[verify.bad]\nlock_timeout = \"5s\"\nsteps = [ { cmd = \"echo hi\" } ]\n")
+	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "bad"); code != 2 || !strings.Contains(errOut, "lock_timeout") {
+		t.Errorf("无 lock 配 lock_timeout 应返回 exit 2: (%d, %q)", code, errOut)
+	}
+
+	// 借锁执行单条临时命令：不跑 steps，不误吞子命令里的 --help / --root / --
+	repo.Write(t, "sub/ok.txt", "1\n")
+	repo.Write(t, "exdevai.toml", `
+[verify.r]
+lock = "rust-build"
+lock_timeout = "3s"
+low_priority = true
+timeout = "5s"
+env = { CARGO_BUILD_JOBS = "2" }
+steps = [ { cmd = "exit 99" } ]
+`)
+	if code, out, errOut := execCLI("", "--root", repo.Root, "verify", "r", "--dir", "sub", "--",
+		"sh", "-c", `test "$CARGO_BUILD_JOBS" = 2 && test "$1" = --help && test "$2" = --root && test -f ok.txt`, "--", "--help", "--root"); code != 0 || errOut != "" ||
+		!strings.Contains(out, "[INFO] 已获取资源锁 rust-build") || !strings.Contains(out, "lock_timeout=3s") {
+		t.Fatalf("借锁执行临时命令应通过且保留子命令参数: (%d, %q, %q)", code, out, errOut)
+	}
+
+	// verify -- 缺命令或单独传 --dir 属于用法错误（exit 2）
+	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "r", "--"); code != 2 || !strings.Contains(errOut, "缺少要执行的命令") {
+		t.Errorf("-- 后缺命令应返回 exit 2: (%d, %q)", code, errOut)
+	}
+	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "r", "--dir", "sub"); code != 2 || !strings.Contains(errOut, "--dir") {
+		t.Errorf("未配 -- 传 --dir 应返回 exit 2: (%d, %q)", code, errOut)
+	}
 }

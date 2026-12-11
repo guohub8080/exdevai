@@ -50,10 +50,6 @@ func tryFileLock(f *os.File) (bool, error) {
 	return false, err
 }
 
-func lockFileBlocking(f *os.File) error {
-	return lockFileEx(f, lockfileExclusiveLock)
-}
-
 func unlockFile(f *os.File) error {
 	ol := syscall.Overlapped{Offset: lockRegionOffset}
 	r1, _, err := procUnlockFileEx.Call(

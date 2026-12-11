@@ -1,13 +1,16 @@
 // Package verify 是跨平台门禁执行器：打印环境印章后按 exdevai.toml 中 [verify.<target>]
-// 的顺序逐步执行命令，原样透传子进程的 stdout / stderr（直接继承、不缓冲）与真实退出码。
+// 的顺序逐步执行命令（或借用目标的资源保护执行单条临时命令），原样透传子进程的 stdout / stderr
+// （直接继承、不缓冲）与真实退出码，并在中断或超时时回收整棵子进程树后再释放资源锁。
 package verify
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -19,18 +22,51 @@ import (
 	"github.com/guohub8080/exdevai/internal/gitutil"
 )
 
-// TimeoutExitCode 是步骤超时被强制终止时的退出码（对齐 POSIX timeout(1) 约定）。
+// TimeoutExitCode 是步骤超时或等锁超时被终止时的退出码（对齐 POSIX timeout(1) 约定）。
 const TimeoutExitCode = 124
 
 // Run 执行 [verify.<target>] 的全部步骤。
 //
 // 返回 (退出码, error)：error 非空表示用法/环境错误（调用方映射为 exit 2）；
-// 否则退出码为 0，或首个失败步骤的真实退出码（超时返回 TimeoutExitCode=124；后续步骤不再执行）。
+// 否则退出码为 0，或首个失败步骤的真实退出码（超时返回 TimeoutExitCode=124，中断返回 1；后续步骤不再执行）。
 func Run(root string, cfg *config.Config, target string, out, errW io.Writer) (int, error) {
-	return runWithOS(root, cfg, target, runtime.GOOS, out, errW)
+	ctx, stop := signal.NotifyContext(context.Background(), verifySignals()...)
+	defer stop()
+	return runWithContext(ctx, root, cfg, target, runtime.GOOS, nil, out, errW)
+}
+
+// RunExec 复用 [verify.<target>] 的资源保护（lock / lock_timeout / low_priority / timeout / env），
+// 直接以参数数组执行单条临时命令（不经 shell 二次拆词）；dir 为空时在仓库根执行。
+func RunExec(root string, cfg *config.Config, target, dir string, argv []string, out, errW io.Writer) (int, error) {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return 2, errors.New("缺少要执行的命令（用法: exdevai verify <target> [--dir <subdir>] -- <cmd> [args...]）")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), verifySignals()...)
+	defer stop()
+	step := execStep{label: formatArgv(argv), argv: append([]string(nil), argv...), dir: dir}
+	return runWithContext(ctx, root, cfg, target, runtime.GOOS, []execStep{step}, out, errW)
+}
+
+type execStep struct {
+	label   string
+	cmdLine string
+	argv    []string
+	dir     string
+	os      []string
+	timeout time.Duration
+}
+
+func (s execStep) matchesOS(goos string) bool {
+	return (config.Step{OS: s.os}).MatchesOS(goos)
 }
 
 func runWithOS(root string, cfg *config.Config, target, goos string, out, errW io.Writer) (int, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), verifySignals()...)
+	defer stop()
+	return runWithContext(ctx, root, cfg, target, goos, nil, out, errW)
+}
+
+func runWithContext(ctx context.Context, root string, cfg *config.Config, target, goos string, override []execStep, out, errW io.Writer) (int, error) {
 	t, ok := cfg.Target(target)
 	if !ok {
 		names := cfg.TargetNames()
@@ -49,23 +85,33 @@ func runWithOS(root string, cfg *config.Config, target, goos string, out, errW i
 		fmt.Fprintf(out, "[INFO] 资源保护: %s\n", summary)
 	}
 	if t.Lock != "" {
-		unlock, err := acquireLock(t.Lock, target, root, out)
+		unlock, code, err := acquireLock(ctx, t.LockTimeout, t.Lock, target, root, out, errW)
 		if err != nil {
 			return 2, err
 		}
+		if code != 0 {
+			return code, nil
+		}
 		defer unlock()
 	}
-	for i, step := range t.Steps {
-		if !step.MatchesOS(goos) {
-			fmt.Fprintf(out, "==> [%d. %s] SKIPPED (os=%s, current=%s)\n", i+1, step.Cmd, strings.Join(step.OS, ","), goos)
+	steps := override
+	if steps == nil {
+		steps = make([]execStep, len(t.Steps))
+		for i, st := range t.Steps {
+			steps[i] = execStep{label: st.Cmd, cmdLine: st.Cmd, dir: st.Dir, os: st.OS, timeout: st.Timeout}
+		}
+	}
+	for i, step := range steps {
+		if !step.matchesOS(goos) {
+			fmt.Fprintf(out, "==> [%d. %s] SKIPPED (os=%s, current=%s)\n", i+1, step.label, strings.Join(step.os, ","), goos)
 			continue
 		}
-		limit := step.Timeout
+		limit := step.timeout
 		if limit <= 0 {
 			limit = t.Timeout
 		}
-		fmt.Fprintf(out, "==> [%d. %s]\n", i+1, step.Cmd)
-		res, err := runStep(step, root, t, limit, out)
+		fmt.Fprintf(out, "==> [%d. %s]\n", i+1, step.label)
+		res, err := runStep(ctx, step, root, t, limit, out)
 		if err != nil {
 			return 2, fmt.Errorf("步骤 %d 无法启动: %w", i+1, err)
 		}
@@ -87,6 +133,9 @@ func guardSummary(t config.VerifyTarget) string {
 	var parts []string
 	if t.Lock != "" {
 		parts = append(parts, "lock="+t.Lock)
+	}
+	if t.LockTimeout > 0 {
+		parts = append(parts, "lock_timeout="+t.LockTimeout.String())
 	}
 	if t.LowPriority {
 		parts = append(parts, "low_priority=true")
@@ -143,47 +192,62 @@ func (r stepResult) rcLabel() string {
 }
 
 // runStep 执行一条步骤并计时；仅当进程无法启动（环境错误）时返回 error。
-func runStep(step config.Step, root string, target config.VerifyTarget, limit time.Duration, out io.Writer) (stepResult, error) {
+// 无论超时还是收到中断信号，都会先终止整棵子进程树并完成 Wait 回收再返回，确保锁释放时无孤儿残留。
+func runStep(ctx context.Context, step execStep, root string, target config.VerifyTarget, limit time.Duration, out io.Writer) (stepResult, error) {
 	start := time.Now()
-	dir, err := stepDir(root, step.Dir)
+	if ctx.Err() != nil {
+		return stepResult{code: 1, elapsed: time.Since(start), signal: true}, nil
+	}
+	dir, err := stepDir(root, step.dir)
 	if err != nil {
 		return stepResult{}, err
 	}
-	cmd := buildCommand(step.Cmd)
+	var cmd *exec.Cmd
+	if len(step.argv) > 0 {
+		cmd = exec.Command(step.argv[0], step.argv[1:]...)
+	} else {
+		cmd = buildCommand(step.cmdLine)
+	}
 	cmd.Dir = dir
 	if len(target.EnvOrder) > 0 {
 		cmd.Env = mergeEnv(os.Environ(), target.Env, target.EnvOrder)
 	}
-	configureProcess(cmd, target.LowPriority, limit > 0)
+	configureProcess(cmd, target.LowPriority)
 	cmd.Stdout = os.Stdout // 直接继承，不经管道、不缓冲
 	cmd.Stderr = os.Stderr
 
-	var runErr error
-	if limit <= 0 && !target.LowPriority {
-		runErr = cmd.Run()
-	} else {
-		if err := cmd.Start(); err != nil {
-			return stepResult{}, err
-		}
-		if target.LowPriority {
-			applyLowPriority(cmd, out)
-		}
-		if limit <= 0 {
-			runErr = cmd.Wait()
-		} else {
-			done := make(chan error, 1)
-			go func() { done <- cmd.Wait() }()
-			timer := time.NewTimer(limit)
-			defer timer.Stop()
-			select {
-			case runErr = <-done:
-			case <-timer.C:
-				killProcessTree(cmd)
-				<-done
-				return stepResult{code: TimeoutExitCode, elapsed: time.Since(start), timedOut: true, limit: limit}, nil
-			}
-		}
+	if err := cmd.Start(); err != nil {
+		return stepResult{}, err
 	}
+	terminate, cleanup := attachProcessGuard(cmd)
+	defer cleanup()
+	if target.LowPriority {
+		applyLowPriority(cmd, out)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var timerC <-chan time.Time
+	if limit > 0 {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-timerC:
+		terminate()
+		<-done
+		return stepResult{code: TimeoutExitCode, elapsed: time.Since(start), timedOut: true, limit: limit}, nil
+	case <-ctx.Done():
+		terminate()
+		<-done
+		return stepResult{code: 1, elapsed: time.Since(start), signal: true}, nil
+	}
+
 	res := stepResult{elapsed: time.Since(start)}
 	if runErr == nil {
 		return res, nil
@@ -283,6 +347,19 @@ func splitWindowsArgs(s string) []string {
 		args = append(args, cur.String())
 	}
 	return args
+}
+
+// formatArgv 把参数数组拼成适合日志打印的单行命令（含空白或空串的参数加引号）。
+func formatArgv(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		if a == "" || strings.IndexFunc(a, unicode.IsSpace) >= 0 {
+			parts[i] = strconv.Quote(a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // formatDuration 以秒（不足 1 秒时以毫秒）展示耗时，如 3s、350ms。

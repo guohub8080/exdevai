@@ -266,8 +266,11 @@ func TestParseErrors(t *testing.T) {
 		"target lock 非字符串":    "[verify.go]\nlock = 1\nsteps = []\n",
 		"target lock 含路径穿越":   "[verify.go]\nlock = \"../escape\"\nsteps = []\n",
 		"target lock 含大写":     "[verify.go]\nlock = \"Rust\"\nsteps = []\n",
-		"target lock 空串":      "[verify.go]\nlock = \"\"\nsteps = []\n",
-		"target low_priority": "[verify.go]\nlow_priority = \"yes\"\nsteps = []\n",
+		"target lock 空串":          "[verify.go]\nlock = \"\"\nsteps = []\n",
+		"target lock_timeout 非串":  "[verify.go]\nlock = \"go\"\nlock_timeout = 3\nsteps = []\n",
+		"target lock_timeout 非正":  "[verify.go]\nlock = \"go\"\nlock_timeout = \"0s\"\nsteps = []\n",
+		"target lock_timeout 无锁":  "[verify.go]\nlock_timeout = \"5m\"\nsteps = []\n",
+		"target low_priority":     "[verify.go]\nlow_priority = \"yes\"\nsteps = []\n",
 		"target timeout 非串":   "[verify.go]\ntimeout = 3\nsteps = []\n",
 		"target timeout 非法":   "[verify.go]\ntimeout = \"abc\"\nsteps = []\n",
 		"target timeout 非正":   "[verify.go]\ntimeout = \"0s\"\nsteps = []\n",
@@ -407,6 +410,7 @@ func TestParseVerifyResourceGuard(t *testing.T) {
 	cfg, err := Parse([]byte(`
 [verify.rust]
 lock = "rust-build"
+lock_timeout = "5m"
 low_priority = true
 timeout = "10m"
 env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
@@ -422,8 +426,8 @@ steps = [
 	if !ok {
 		t.Fatal("应找到 verify.rust")
 	}
-	if tgt.Lock != "rust-build" || !tgt.LowPriority || tgt.Timeout != 10*time.Minute {
-		t.Errorf("资源字段解析不符: lock=%q low=%v timeout=%v", tgt.Lock, tgt.LowPriority, tgt.Timeout)
+	if tgt.Lock != "rust-build" || tgt.LockTimeout != 5*time.Minute || !tgt.LowPriority || tgt.Timeout != 10*time.Minute {
+		t.Errorf("资源字段解析不符: lock=%q lock_timeout=%v low=%v timeout=%v", tgt.Lock, tgt.LockTimeout, tgt.LowPriority, tgt.Timeout)
 	}
 	if wantOrder := []string{"CARGO_BUILD_JOBS", "RUST_TEST_THREADS"}; !reflect.DeepEqual(tgt.EnvOrder, wantOrder) {
 		t.Errorf("EnvOrder = %v, 期望 %v", tgt.EnvOrder, wantOrder)

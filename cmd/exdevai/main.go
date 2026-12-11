@@ -41,8 +41,9 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         勾选 guards.rules 后追加第 6 项内置局部硬约束
   scope [ticket-path] [--commits sha1,sha2]
         校验改动集合（base..HEAD ∪ 工作区）是否全部落在工单 writable_paths 内
-  verify <target>
-        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码
+  verify <target> [--dir <subdir>] [-- <cmd> [args...]]
+        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码；
+        传入 -- <cmd...> 时借用该目标的 lock / lock_timeout / low_priority / timeout / env 执行单条临时命令
   handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] | close <id-or-path>
         工单状态机：列表 / 签发 / 归档
   hook pre-commit | pre-push | agent-guard
@@ -76,7 +77,7 @@ var commandUsage = map[string]string{
 	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts[,...]] [--force]",
 	"check":   "用法: exdevai check [--no-strict-size]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
-	"verify":  "用法: exdevai verify <target>（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
+	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
 	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] | close <id-or-path>",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] | search <keyword...> | show [--inbox] <id...> | " +
@@ -189,6 +190,9 @@ func cliError(stderr io.Writer, err error) int {
 
 func wantsHelp(args []string) bool {
 	for _, a := range args {
+		if a == "--" {
+			return false
+		}
 		if a == "-h" || a == "--help" {
 			return true
 		}
@@ -196,10 +200,14 @@ func wantsHelp(args []string) bool {
 	return false
 }
 
-// extractRoot 从任意位置取出全局参数 --root（支持 --root <dir> 与 --root=<dir>），返回其余参数。
+// extractRoot 从任意位置取出全局参数 --root（支持 --root <dir> 与 --root=<dir>），返回其余参数；遇 -- 停止扫描。
 func extractRoot(args []string) (root string, rest []string, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
 		var value string
 		switch {
 		case a == "--root" || a == "-root":
@@ -400,18 +408,40 @@ func (c *cli) cmdScope(args []string) int {
 }
 
 func (c *cli) cmdVerify(args []string) int {
-	_, positional, err := parseOptions(commandUsage["verify"], args, nil)
+	before := args
+	var execArgs []string
+	hasSep := false
+	for i, a := range args {
+		if a == "--" {
+			before = args[:i]
+			execArgs = args[i+1:]
+			hasSep = true
+			break
+		}
+	}
+	values, positional, err := parseOptions(commandUsage["verify"], before, []option{{name: "dir"}})
 	if err != nil {
 		return cliError(c.stderr, err)
 	}
 	if len(positional) != 1 {
 		return cliError(c.stderr, errors.New(commandUsage["verify"]))
 	}
+	if !hasSep && values["dir"] != "" {
+		return cliError(c.stderr, fmt.Errorf("--dir 仅在与 -- <cmd...> 联用时有效（%s）", commandUsage["verify"]))
+	}
+	if hasSep && len(execArgs) == 0 {
+		return cliError(c.stderr, fmt.Errorf("-- 之后缺少要执行的命令（%s）", commandUsage["verify"]))
+	}
 	cfg, err := c.loadConfig()
 	if err != nil {
 		return cliError(c.stderr, err)
 	}
-	code, err := verify.Run(c.root, cfg, positional[0], c.stdout, c.stderr)
+	var code int
+	if hasSep {
+		code, err = verify.RunExec(c.root, cfg, positional[0], values["dir"], execArgs, c.stdout, c.stderr)
+	} else {
+		code, err = verify.Run(c.root, cfg, positional[0], c.stdout, c.stderr)
+	}
 	if err != nil {
 		return cliError(c.stderr, err)
 	}

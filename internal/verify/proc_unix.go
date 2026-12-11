@@ -6,24 +6,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"syscall"
 )
 
-// configureProcess 设置 Unix 子进程属性：需要超时回收时建独立进程组便于整棵树强杀。
-func configureProcess(cmd *exec.Cmd, _, needGroup bool) {
-	if needGroup {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
+func verifySignals() []os.Signal {
+	return []os.Signal{os.Interrupt, syscall.SIGTERM}
 }
 
-// applyLowPriority 在子进程启动后用 POSIX setpriority 降低优先级（+10，无需 root，子进程继承）。
-// 若处于受限沙箱/容器被内核拒绝（EPERM/EACCES），打印 [INFO] 提示后优雅继续，不污染子进程 stderr。
+// configureProcess 统一为 Unix 子进程建独立进程组，便于进程组级降权、超时回收与中断防孤儿。
+func configureProcess(cmd *exec.Cmd, _ bool) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+// attachProcessGuard 返回终止整棵子进程树的函数与清理函数。
+func attachProcessGuard(cmd *exec.Cmd) (terminate func(), cleanup func()) {
+	return func() { killProcessTree(cmd) }, func() {}
+}
+
+// applyLowPriority 对整棵子进程组应用 POSIX setpriority（+10，无需 root），
+// 覆盖 shell 及其已派生/将派生的子进程；受限沙箱被拒绝时打 [INFO] 优雅继续，不污染子进程 stderr。
 func applyLowPriority(cmd *exec.Cmd, out io.Writer) {
 	if cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return
 	}
-	err := syscall.Setpriority(syscall.PRIO_PROCESS, cmd.Process.Pid, 10)
+	err := syscall.Setpriority(syscall.PRIO_PGRP, cmd.Process.Pid, 10)
 	if err == nil || errors.Is(err, syscall.ESRCH) {
 		return
 	}
