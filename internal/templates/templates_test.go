@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -368,11 +369,16 @@ func TestInitPresetTS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("预设生成的 exdevai.toml 解析失败: %v\n%s", err, data)
 	}
-	if len(cfg.Guards.Rules) != len(tsRules) || cfg.Guards.Rules[0] != "ts-no-lodash" {
-		t.Errorf("Guards.Rules = %v", cfg.Guards.Rules)
+	wantRules := []string{
+		"git-lf", "no-tracked-bin", "no-tmp-hardcode",
+		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
 	}
-	if got := strings.Join(cfg.TargetNames(), ","); got != "go,docs,ts" {
-		t.Errorf("targets = %q", got)
+	if !reflect.DeepEqual(cfg.Guards.Rules, wantRules) {
+		t.Errorf("Guards.Rules = %v, 期望 %v", cfg.Guards.Rules, wantRules)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "docs,ts" {
+		t.Errorf("targets = %q, 期望 docs,ts（不应夹带无关的 go 目标）", got)
 	}
 	tgt, _ := cfg.Target("ts")
 	if len(tgt.Steps) != 2 || tgt.Steps[0].Cmd != "npx eslint ." || tgt.Steps[1].Cmd != "npx tsc --noEmit" {
@@ -389,7 +395,69 @@ func TestInitPresetTS(t *testing.T) {
 	}
 }
 
-func TestInitPresetTSNeverOverwrites(t *testing.T) {
+func TestInitPresetMulti(t *testing.T) {
+	// 1) Tauri 常见组合：rust,ts
+	root := t.TempDir()
+	runInit(t, root, InitOptions{Preset: "rust,ts"})
+	data, err := os.ReadFile(filepath.Join(root, "exdevai.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		t.Fatalf("rust,ts 生成的 exdevai.toml 解析失败: %v\n%s", err, data)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "docs,rust,ts" {
+		t.Errorf("rust,ts targets = %q", got)
+	}
+	wantRustTS := []string{
+		"git-lf", "no-tracked-bin", "no-tmp-hardcode", "rust-no-unwrap",
+		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+	}
+	if !reflect.DeepEqual(cfg.Guards.Rules, wantRustTS) {
+		t.Errorf("rust,ts rules = %v, 期望 %v", cfg.Guards.Rules, wantRustTS)
+	}
+	if _, err := os.Stat(filepath.Join(root, "eslint.config.js")); err != nil {
+		t.Errorf("含 ts 的组合应生成 eslint.config.js: %v", err)
+	}
+
+	// 2) go, py（带空白）：不应生成 eslint.config.js，保持声明顺序
+	root2 := t.TempDir()
+	runInit(t, root2, InitOptions{Preset: "go, py"})
+	data2, err := os.ReadFile(filepath.Join(root2, "exdevai.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := config.Parse(data2)
+	if err != nil {
+		t.Fatalf("go,py 解析失败: %v\n%s", err, data2)
+	}
+	if got := strings.Join(cfg2.TargetNames(), ","); got != "docs,go,py" {
+		t.Errorf("go,py targets = %q", got)
+	}
+	if want := []string{"git-lf", "no-tracked-bin", "no-tmp-hardcode", "py-utf8"}; !reflect.DeepEqual(cfg2.Guards.Rules, want) {
+		t.Errorf("go,py rules = %v, 期望 %v", cfg2.Guards.Rules, want)
+	}
+	if _, err := os.Stat(filepath.Join(root2, "eslint.config.js")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("不含 ts 时不应生成 eslint.config.js: %v", err)
+	}
+
+	// 3) 全部四种语言同时组合：解析合法且顺序保留
+	allTOML, err := TOMLForPreset("py,rust,go,ts")
+	if err != nil {
+		t.Fatalf("TOMLForPreset(all): %v", err)
+	}
+	cfgAll, err := config.Parse(allTOML)
+	if err != nil {
+		t.Fatalf("all preset TOML 解析失败: %v\n%s", err, allTOML)
+	}
+	if got := strings.Join(cfgAll.TargetNames(), ","); got != "docs,py,rust,go,ts" {
+		t.Errorf("all targets = %q", got)
+	}
+}
+
+func TestInitPresetNeverOverwrites(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "exdevai.toml"), []byte("[guards]\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -397,8 +465,14 @@ func TestInitPresetTSNeverOverwrites(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "eslint.config.js"), []byte("// mine\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := runInit(t, root, InitOptions{Preset: PresetTS})
-	for _, want := range []string{"[INFO] 已存在，跳过: exdevai.toml", "[INFO] 已存在，跳过: eslint.config.js", "预设 ts 未改动已有 exdevai.toml", "[verify.ts]"} {
+	got := runInit(t, root, InitOptions{Preset: "rust,ts"})
+	for _, want := range []string{
+		"[INFO] 已存在，跳过: exdevai.toml",
+		"[INFO] 已存在，跳过: eslint.config.js",
+		"预设 rust,ts 未改动已有 exdevai.toml",
+		"[verify.rust]",
+		"[verify.ts]",
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("输出应含 %q:\n%s", want, got)
 		}
@@ -411,13 +485,28 @@ func TestInitPresetTSNeverOverwrites(t *testing.T) {
 	}
 }
 
-func TestInitUnknownPreset(t *testing.T) {
-	root := t.TempDir()
-	var out bytes.Buffer
-	if err := Init(root, InitOptions{Preset: "py"}, &out); err == nil || !strings.Contains(err.Error(), "未知预设") {
-		t.Errorf("未知预设应报错: %v", err)
+func TestInitInvalidPresets(t *testing.T) {
+	cases := map[string]struct {
+		spec string
+		want string
+	}{
+		"未知预设":  {"java", "未知预设"},
+		"大小写敏感": {"TS", "未知预设"},
+		"重复预设":  {"ts,ts", "重复指定预设"},
+		"尾部空项":  {"rust,", "含空项"},
+		"首部空项":  {",ts", "含空项"},
+		"纯空白":   {"   ", "含空项"},
+		"混合含未知": {"rust,cpp", "未知预设"},
 	}
-	if _, err := os.Stat(filepath.Join(root, "exdevai.toml")); err == nil {
-		t.Error("未知预设不应写入任何文件")
+	for name, tc := range cases {
+		root := t.TempDir()
+		var out bytes.Buffer
+		err := Init(root, InitOptions{Preset: tc.spec}, &out)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s (%q): 期望错误含 %q，实际 %v", name, tc.spec, tc.want, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(root, "exdevai.toml")); statErr == nil {
+			t.Errorf("%s (%q): 非法预设不应写入任何文件", name, tc.spec)
+		}
 	}
 }

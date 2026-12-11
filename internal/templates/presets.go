@@ -1,0 +1,184 @@
+package templates
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// 内置语言预设名（可单选或用逗号自由组合，如 --preset rust,ts）。
+const (
+	PresetGo   = "go"
+	PresetRust = "rust"
+	PresetPy   = "py"
+	PresetTS   = "ts"
+)
+
+type presetSpec struct {
+	name        string
+	rules       []string
+	verifyBlock string
+}
+
+// commonPresetRules 是任意 --preset 都会自动启用的通用跨平台底座规则。
+var commonPresetRules = []string{
+	"git-lf", "no-tracked-bin", "no-tmp-hardcode",
+}
+
+// presetRegistry 按固定顺序定义全部内置语言预设。
+var presetRegistry = []presetSpec{
+	{
+		name: PresetGo,
+		verifyBlock: `[verify.go]
+steps = [
+  { cmd = "go vet ./..." },
+  { cmd = "go test -count=1 ./..." },
+]`,
+	},
+	{
+		name:  PresetRust,
+		rules: []string{"rust-no-unwrap"},
+		verifyBlock: `[verify.rust]
+steps = [
+  { cmd = "cargo clippy --all-targets -- -D warnings" },
+  { cmd = "cargo test" },
+]`,
+	},
+	{
+		name:  PresetPy,
+		rules: []string{"py-utf8"},
+		verifyBlock: `[verify.py]
+steps = [
+  { cmd = "pytest" },
+]`,
+	},
+	{
+		name: PresetTS,
+		rules: []string{
+			"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+			"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+		},
+		verifyBlock: `[verify.ts]
+steps = [
+  { cmd = "npx eslint ." },
+  { cmd = "npx tsc --noEmit" },
+]`,
+	},
+}
+
+const presetVerifyHeader = `# 跨平台门禁目标：可定义任意多个，用 ` + "`exdevai verify <target>`" + ` 执行
+# 单条 step 可选 dir = "子目录" 与 os = "macos" / ["macos", "linux"]（不匹配的平台自动跳过）
+[verify.docs]
+steps = [
+  { cmd = "exdevai check" },
+]`
+
+// PresetNames 按固定顺序返回全部合法的内置语言预设名。
+func PresetNames() []string {
+	out := make([]string, len(presetRegistry))
+	for i, p := range presetRegistry {
+		out[i] = p.name
+	}
+	return out
+}
+
+func lookupPreset(name string) (presetSpec, bool) {
+	for _, p := range presetRegistry {
+		if p.name == name {
+			return p, true
+		}
+	}
+	return presetSpec{}, false
+}
+
+// ParsePresets 解析逗号分隔的预设列表（如 "ts" 或 "rust,ts"）；空串返回 nil。
+// 未知预设、空项或重复项均返回错误。
+func ParsePresets(spec string) ([]string, error) {
+	if spec == "" {
+		return nil, nil
+	}
+	parts := strings.Split(spec, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	validList := strings.Join(PresetNames(), ", ")
+	for _, raw := range parts {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("预设列表 %q 含空项（支持: %s；可用逗号组合，如 --preset rust,ts）", spec, validList)
+		}
+		if _, ok := lookupPreset(name); !ok {
+			return nil, fmt.Errorf("未知预设 %q（支持: %s；可用逗号组合，如 --preset rust,ts）", name, validList)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("重复指定预设 %q", name)
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+func hasPreset(presets []string, target string) bool {
+	for _, p := range presets {
+		if p == target {
+			return true
+		}
+	}
+	return false
+}
+
+// composePreset 生成所选预设组合后的 guards.rules 列表与 [verify.<lang>] 块。
+func composePreset(presets []string) (rules []string, verifyBlocks string) {
+	seen := map[string]bool{}
+	addRule := func(r string) {
+		if !seen[r] {
+			seen[r] = true
+			rules = append(rules, r)
+		}
+	}
+	for _, r := range commonPresetRules {
+		addRule(r)
+	}
+	blocks := make([]string, 0, len(presets))
+	for _, name := range presets {
+		p, _ := lookupPreset(name)
+		for _, r := range p.rules {
+			addRule(r)
+		}
+		blocks = append(blocks, p.verifyBlock)
+	}
+	return rules, strings.Join(blocks, "\n\n")
+}
+
+func presetRulesLine(presets, rules []string) string {
+	return "rules = [\"" + strings.Join(rules, "\", \"") + "\"]   # --preset " +
+		strings.Join(presets, ",") + "（exdevai rules list 查看）"
+}
+
+// TOMLForPreset 返回 preset 组合对应的 exdevai.toml：
+// spec 为空时返回内置默认模板；否则启用通用底座 + 所选语言规则，仅生成 [verify.docs] 与所选语言各自的 [verify.<lang>]。
+func TOMLForPreset(spec string) ([]byte, error) {
+	presets, err := ParsePresets(spec)
+	if err != nil {
+		return nil, err
+	}
+	if len(presets) == 0 {
+		return TOML(), nil
+	}
+	rules, verifyBlocks := composePreset(presets)
+	lines := strings.Split(string(TOML()), "\n")
+	rulesIdx := -1
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "# rules = [") {
+			rulesIdx = i
+			break
+		}
+	}
+	if rulesIdx < 0 {
+		return nil, errors.New("内置 exdevai.toml 模板缺少 guards.rules 注释行")
+	}
+	head := append([]string(nil), lines[:rulesIdx+1]...)
+	head[rulesIdx] = presetRulesLine(presets, rules)
+	out := strings.Join(head, "\n") + "\n\n" + presetVerifyHeader + "\n\n" + verifyBlocks + "\n"
+	return []byte(out), nil
+}

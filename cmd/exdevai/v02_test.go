@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -472,14 +473,50 @@ func TestKnowledgebaseNeverAbbreviated(t *testing.T) {
 }
 
 func TestInitPresetCLI(t *testing.T) {
+	// 1) 多语言组合初始化 + 提交 + 自检 6/6 全通过闭环（验证生成的 eslint.config.js 自身也通过全部规则）
 	repo := gitutiltest.NewRepo(t)
-	if code, out, errOut := execCLI("", "--root", repo.Root, "init", "--preset", "ts"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: eslint.config.js") {
-		t.Fatalf("init --preset ts = (%d, %q, %q)", code, out, errOut)
+	if code, out, errOut := execCLI("", "--root", repo.Root, "init", "--preset", "rust,ts"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: eslint.config.js") {
+		t.Fatalf("init --preset rust,ts = (%d, %q, %q)", code, out, errOut)
 	}
-	if code, _, errOut := execCLI("", "--root", repo.Root, "init", "--preset", "py"); code == 0 || !strings.Contains(errOut, "未知预设") {
-		t.Errorf("未知预设应失败: (%d, %q)", code, errOut)
+	repo.Git(t, "add", "--", ".")
+	repo.Git(t, "commit", "-q", "-m", "init rust,ts")
+	if code, out, errOut := execCLI("", "--root", repo.Root, "check"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] exdevai check 通过 (6/6)") {
+		t.Fatalf("init --preset rust,ts 提交后 check 应 6/6 通过: (%d, %q, %q)", code, out, errOut)
 	}
-	if code, _, _ := execCLI("", "--root", repo.Root, "init", "--preset"); code != 2 {
-		t.Errorf("--preset 缺值应为用法错误 exit 2, got %d", code)
+
+	// 2) 非法 / 重复 / 缺值预设一律 exit 2
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--root", repo.Root, "init", "--preset", "java"}, "未知预设"},
+		{[]string{"--root", repo.Root, "init", "--preset", "ts,ts"}, "重复指定预设"},
+		{[]string{"--root", repo.Root, "init", "--preset", "rust,"}, "含空项"},
+		{[]string{"--root", repo.Root, "init", "--preset"}, "需要一个值"},
+	} {
+		code, _, errOut := execCLI("", tc.args...)
+		if code != 2 || !strings.Contains(errOut, tc.want) {
+			t.Errorf("init %v = (%d, %q), 期望 exit 2 且含 %q", tc.args, code, errOut, tc.want)
+		}
+	}
+}
+
+func TestVerifyStepOSCLI(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
+	repo.Write(t, "exdevai.toml", "[verify.cross]\nsteps = [\n  { cmd = \"exit 7\", os = \""+otherOS+"\" },\n]\n")
+	code, out, errOut := execCLI("", "--root", repo.Root, "verify", "cross")
+	if code != 0 || errOut != "" || !strings.Contains(out, "SKIPPED (os="+otherOS+", current="+runtime.GOOS+")") {
+		t.Fatalf("verify 跳过不匹配平台步骤失败: (%d, %q, %q)", code, out, errOut)
+	}
+	// 非法 os 名按配置错误返回 exit 2
+	repo.Write(t, "exdevai.toml", "[verify.cross]\nsteps = [ { cmd = \"echo hi\", os = \"Windows\" } ]\n")
+	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "cross"); code != 2 || !strings.Contains(errOut, "未知操作系统") {
+		t.Errorf("非法 os 应返回 exit 2: (%d, %q)", code, errOut)
 	}
 }

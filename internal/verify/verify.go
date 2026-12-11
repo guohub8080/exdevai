@@ -24,6 +24,10 @@ import (
 // 返回 (退出码, error)：error 非空表示用法/环境错误（调用方映射为 exit 2）；
 // 否则退出码为 0，或首个失败步骤的真实退出码（后续步骤不再执行）。
 func Run(root string, cfg *config.Config, target string, out, errW io.Writer) (int, error) {
+	return runWithOS(root, cfg, target, runtime.GOOS, out, errW)
+}
+
+func runWithOS(root string, cfg *config.Config, target, goos string, out, errW io.Writer) (int, error) {
 	t, ok := cfg.Target(target)
 	if !ok {
 		names := cfg.TargetNames()
@@ -37,8 +41,12 @@ func Run(root string, cfg *config.Config, target string, out, errW io.Writer) (i
 	if err != nil {
 		return 2, err
 	}
-	fmt.Fprintf(out, "[env] os=%s/%s git=%s\n", runtime.GOOS, runtime.GOARCH, sha)
+	fmt.Fprintf(out, "[env] os=%s/%s git=%s\n", goos, runtime.GOARCH, sha)
 	for i, step := range t.Steps {
+		if !step.MatchesOS(goos) {
+			fmt.Fprintf(out, "==> [%d. %s] SKIPPED (os=%s, current=%s)\n", i+1, step.Cmd, strings.Join(step.OS, ","), goos)
+			continue
+		}
 		fmt.Fprintf(out, "==> [%d. %s]\n", i+1, step.Cmd)
 		res, err := runStep(step, root)
 		if err != nil {

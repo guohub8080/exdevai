@@ -247,3 +247,68 @@ func TestStepDirRelativeToRoot(t *testing.T) {
 		t.Errorf("空 dir 应为仓库根: %q", got)
 	}
 }
+
+func TestStepOSFilter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写；Windows 跳过逻辑见下方 TestStepOSFilterAllSkipped")
+	}
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
+	cfg := mustConfig(t, `
+[verify.cross]
+steps = [
+  { cmd = "echo common" },
+  { cmd = "exit 9", dir = "nonexistent-os-dir", os = "`+otherOS+`" },
+  { cmd = "echo matched", os = ["`+runtime.GOOS+`", "`+otherOS+`"] },
+]
+`)
+	var out, errBuf bytes.Buffer
+	var code int
+	var err error
+	procOut, procErr := captureProcess(t, func() { code, err = Run(repo.Root, cfg, "cross", &out, &errBuf) })
+	if err != nil || code != 0 {
+		t.Fatalf("Run = (%d, %v)\nout:\n%s\nerr:\n%s", code, err, out.String(), errBuf.String())
+	}
+	if procOut != "common\nmatched\n" || procErr != "" {
+		t.Errorf("仅应执行命中的步骤: procOut=%q procErr=%q", procOut, procErr)
+	}
+	wantSkip := "==> [2. exit 9] SKIPPED (os=" + otherOS + ", current=" + runtime.GOOS + ")\n"
+	if !strings.Contains(out.String(), wantSkip) {
+		t.Errorf("输出应含跳过行 %q，实际:\n%s", wantSkip, out.String())
+	}
+	if !strings.Contains(out.String(), "==> [3. echo matched]\n") || !strings.Contains(out.String(), "==> [3] OK (") {
+		t.Errorf("跳过步骤后，后续步骤编号应保持原序:\n%s", out.String())
+	}
+}
+
+func TestStepOSFilterAllSkipped(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	cfg := mustConfig(t, `
+[verify.mac]
+steps = [
+  { cmd = "never-run-1", dir = "nope", os = "macos" },
+  { cmd = "never-run-2", os = ["darwin", "linux"] },
+]
+`)
+	var out, errBuf bytes.Buffer
+	code, err := runWithOS(repo.Root, cfg, "mac", "windows", &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("全部步骤被跳过时应返回 (0, nil)，实际 (%d, %v)", code, err)
+	}
+	for _, want := range []string{
+		"[env] os=windows/",
+		"==> [1. never-run-1] SKIPPED (os=darwin, current=windows)",
+		"==> [2. never-run-2] SKIPPED (os=darwin,linux, current=windows)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("输出应含 %q:\n%s", want, out.String())
+		}
+	}
+}

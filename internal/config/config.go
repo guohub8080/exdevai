@@ -55,6 +55,36 @@ type Guards struct {
 type Step struct {
 	Cmd string // 命令行；dir 为空时在仓库根执行，相对路径基于仓库根
 	Dir string
+	OS  []string // 可选操作系统白名单（规范化为 GOOS：darwin / linux / windows）；空表示全平台执行
+}
+
+// NormalizeOS 校验并规范化门禁步骤的 os 名称（严格小写：darwin、macos→darwin、linux、windows）。
+func NormalizeOS(name string) (string, bool) {
+	switch name {
+	case "darwin", "macos":
+		return "darwin", true
+	case "linux", "windows":
+		return name, true
+	default:
+		return "", false
+	}
+}
+
+// MatchesOS 报告 goos（runtime.GOOS 或 macos 别名）是否命中该步骤的 os 过滤；未配置 os 时对全部平台生效。
+func (s Step) MatchesOS(goos string) bool {
+	if len(s.OS) == 0 {
+		return true
+	}
+	norm, ok := NormalizeOS(goos)
+	if !ok {
+		norm = goos
+	}
+	for _, o := range s.OS {
+		if o == norm {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifyTarget 是一个具名门禁目标。
@@ -738,14 +768,61 @@ func buildStep(target string, idx int, t *table) (Step, error) {
 			} else {
 				st.Dir = v.str
 			}
+		case "os":
+			oses, err := parseStepOS(target, idx, t, k)
+			if err != nil {
+				return st, err
+			}
+			st.OS = oses
 		default:
-			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd 与 dir）", target, idx, k)
+			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd、dir 与 os）", target, idx, k)
 		}
 	}
 	if strings.TrimSpace(st.Cmd) == "" {
 		return st, fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项缺少非空的 cmd", t.line, target, idx)
 	}
 	return st, nil
+}
+
+// parseStepOS 解析并校验步骤的 os 键：支持单字符串或非空字符串数组，合法值严格小写（darwin / macos / linux / windows）。
+func parseStepOS(target string, idx int, t *table, key string) ([]string, error) {
+	v := t.vals[key]
+	type item struct {
+		raw  string
+		line int
+	}
+	var raw []item
+	switch v.kind {
+	case "string":
+		raw = []item{{raw: v.str, line: v.line}}
+	case "array":
+		if len(v.arr) == 0 {
+			return nil, t.errf(key, "[verify.%s].steps 第 %d 项的 os 数组不能为空（全平台执行请省略 os）", target, idx)
+		}
+		raw = make([]item, 0, len(v.arr))
+		for i, it := range v.arr {
+			if !it.is("string") {
+				return nil, fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项的 os 第 %d 项须为字符串，实际为 %s", it.line, target, idx, i+1, it.describe())
+			}
+			raw = append(raw, item{raw: it.str, line: it.line})
+		}
+	default:
+		return nil, t.errf(key, "[verify.%s].steps 第 %d 项的 os 期望字符串或字符串数组，实际为 %s", target, idx, v.describe())
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, it := range raw {
+		norm, ok := NormalizeOS(it.raw)
+		if !ok {
+			return nil, fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项的 os 含未知操作系统 %q（仅支持 darwin、macos、linux、windows，严格小写）", it.line, target, idx, it.raw)
+		}
+		if seen[norm] {
+			return nil, fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项的 os 重复指定操作系统 %q（规范化后为 %s）", it.line, target, idx, it.raw, norm)
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out, nil
 }
 
 func (d *document) build() (*Config, error) {
