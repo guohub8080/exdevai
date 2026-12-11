@@ -1,6 +1,6 @@
 ---
 id: core-007-verify-guard-hardening
-status: OPEN
+status: READY_FOR_REVIEW
 owner: worker
 base_commit: a96b00d
 platforms_required:
@@ -66,13 +66,14 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`<sha>`
+- **交付提交**：`21cefc2`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| any | `<os>/<arch>` | `<sha>` | `rc=0` | PENDING |
+| any | `darwin/arm64`（交叉编译 `windows/amd64`、`linux/amd64` 通过） | `21cefc2` | `go vet` + `go test -count=1 ./...` rc=0；`check` rc=0 | PASS |
 
-- **写锁自检**：`exdevai scope` → `rc=?`
-- **待裁决 / 阻塞项**：
+- **写锁自检**：`exdevai scope handoffs/active/core-007-verify-guard-hardening.md` → `rc=0`（16 个变更路径均落在写锁内）
+- **待裁决 / 阻塞项**：无。
 - **建议上游同步的规则或 Spec 变更**：
+  1. `spec/README.md` 与 `README.md` 补充 `[verify.<target>]` 的 `lock_timeout`、信号中断回收子进程树后再释放锁（Unix `Setpgid` + `PRIO_PGRP`、Windows Job Object `KILL_ON_JOB_CLOSE`）、以及借锁单步执行用法 `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]`。
