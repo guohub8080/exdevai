@@ -54,10 +54,15 @@ block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
 block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
 rules = []                       # 可选勾选内置局部硬约束（未知或重复规则名 exit 2）
 
-[verify.<target>]                # 可定义任意多个目标，如 [verify.docs]、[verify.go]、[verify.all]
+[verify.<target>]                # 可定义任意多个目标，如 [verify.docs]、[verify.go]、[verify.rust]、[verify.gpu]
+# 以下四项资源保护全部可选，不写零开销、不绑死：
+# lock = "rust-build"            # 跨进程内核互斥锁（~/.exdevai/locks/<name>.lock，崩溃自动释放）
+# low_priority = true            # 低优先级调度（Unix setpriority +10 / Windows BELOW_NORMAL），防桌面与 GPU 卡死
+# timeout = "10m"                # 单步默认超时（超时杀整棵子进程树并返回 exit 124）
+# env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
 steps = [
   { cmd = "go vet ./...", dir = "" },          # dir 省略或 "" 表示仓库根；相对路径基于仓库根
-  { cmd = "go test -count=1 ./...", dir = "", os = ["macos", "linux"] }, # os 可选：单串或数组（darwin/macos/linux/windows），不匹配自动跳过
+  { cmd = "go test -count=1 ./...", dir = "", os = ["macos", "linux"] }, # os 可选：单串或数组（darwin/macos/linux/windows），不匹配自动跳过；也可配单步 timeout
 ]
 ```
 
@@ -67,7 +72,7 @@ steps = [
 - 节头 `[section]` 与两段节头 `[verify.<target>]`；
 - 标量键值：整数（`180`）、布尔（`true`/`false`）、字符串（双引号/单引号）；
 - 字符串数组：`key = ["a", "b"]`（支持跨多行，允许尾逗号）；
-- 内联表数组（供 `steps` 使用）：`steps = [ { cmd = "...", dir = "...", os = "macos" }, ... ]`（支持跨多行，允许尾逗号，`dir` 与 `os` 可省略；`os` 支持单字符串或非空字符串数组）；
+- 内联表与内联表数组：`env = { KEY = "VAL" }` 与 `steps = [ { cmd = "...", dir = "...", os = "macos", timeout = "5m" }, ... ]`（支持跨多行，允许尾逗号，`dir`/`os`/`timeout` 可省略；`os` 支持单字符串或非空字符串数组）；
 - 重复键、未知节/未知键、或未闭合引号/括号均按配置错误明确报错（exit 2，宁严勿松，防止拼写错误静默放过）。
 
 ---
@@ -125,13 +130,16 @@ steps = [
 - 仅放行被选中的工单文件自身（统一 POSIX 相对路径比对；同分支其他工单须在独立分支或先于本单 `base_commit` 入库，否则使用 `--commits`），其余任何路径不匹配 `writable_paths` 则打印全部越界路径并返回 `1`。
 
 ### 4. `exdevai verify <target>`
-- 从 `exdevai.toml` 读取 `[verify.<target>]` 的 `steps`；未定义该 target 时列出可用 targets 并返回 `2`。
-- 首行固定打印跨平台环境印章：`[env] os=<runtime.GOOS>/<runtime.GOARCH> git=<short-sha>`。
+- 从 `exdevai.toml` 读取 `[verify.<target>]`（含可选资源保护字段 `lock`、`low_priority`、`timeout`、`env`）与 `steps`；未定义该 target 时列出可用 targets 并返回 `2`。
+- 首行固定打印跨平台环境印章：`[env] os=<runtime.GOOS>/<runtime.GOARCH> git=<short-sha>`；若启用了任一资源保护项，次行打印 `[INFO] 资源保护: ...`（`env` 仅打印键名不回显值）。
+- 若配置了 `lock`：通过内核级文件锁（Unix `flock` / Windows `LockFileEx`，路径 `EXDEVAI_LOCKS_DIR` 或 `~/.exdevai/locks/<name>.lock`，进程崩溃由 OS 自动释放）跨会话排他排队，被占用时打印持锁者信息并等待。
 - 依次执行每条 `step`：
   - 若配置了 `os` 且当前 `runtime.GOOS` 不命中（`macos` 归一化为 `darwin`）：打印 `==> [序号. cmd] SKIPPED (os=..., current=...)`，跳过目录校验与命令执行（不视为失败，保持步骤序号）；
   - 否则打印 `==> [序号. cmd]`；
-  - 在 `dir`（空为仓库根）中执行命令（macOS/Linux 用 `sh -c`，Windows 用 `cmd /C` 或优先解析常规参数；统一直接继承 `os.Stdout` / `os.Stderr` 不缓冲）；
+  - 在 `dir`（空为仓库根）中执行命令（macOS/Linux 用 `sh -c`，Windows 用 `cmd /C` 或优先解析常规参数；按需注入 `env`、应用 `low_priority`；统一直接继承 `os.Stdout` / `os.Stderr` 不缓冲）；
+  - 若触发 `timeout`（单步优先于 target 默认）：强杀整棵子进程树（Unix 进程组 `SIGKILL` / Windows `taskkill /T /F`），向 stderr 打印 `==> [序号] rc=timeout FAILED (Ns, limit=...)` 并以 **`124`** 退出；
   - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
+- 诚实边界：`verify` 无法在驱动层硬切 GPU 算力百分比，也无法接管绕过 `verify` 的裸命令或 IDE 后台语言服务器（如 `rust-analyzer`），这类宿主配置由 `SKILL.md` 指引 AI 提示用户按需设置。
 
 ### 5. `exdevai handoff <status|new|close>`
 - `exdevai handoff status`：表格打印 `handoffs/active/*.md` 的 `id | status | owner | platforms | writable_paths`；为空时打印 `[INFO] 无活跃工单`。

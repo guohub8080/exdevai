@@ -1,6 +1,6 @@
 ---
 id: core-006-verify-resource-guard
-status: READY_FOR_REVIEW
+status: CLOSED
 owner: worker
 base_commit: f2f4ffe
 platforms_required:

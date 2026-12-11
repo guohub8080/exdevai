@@ -64,7 +64,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go\|rust\|py\|ts[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts` 逗号组合（如 `rust,ts`），自动启用对应规则与 `[verify.*]`，含 `ts` 时追加 `eslint.config.js` |
 | `exdevai check [--no-strict-size]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束 |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
-| `exdevai verify <target>` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤：首行打印 `[env] os=<GOOS>/<GOARCH> git=<sha>`，支持 `dir` 与 `os` 过滤（不匹配平台自动 `SKIPPED`），原样透传输出与真实退出码 |
+| `exdevai verify <target>` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`low_priority`、`timeout`、`env`），原样透传输出与真实退出码（超时返回 `124`） |
 | `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] \| close <id-or-path>` | 工单状态机：列表、基于模板签发（`base_commit` 取 HEAD）、归档为 `CLOSED` |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
@@ -113,7 +113,7 @@ exdevai knowledgebase inbox list | approve <id> | reject <id>                   
 | 码 | 含义 |
 |---|---|
 | `0` | 全部通过 / 允许放行 |
-| `1` | 检查不通过、越界写入、门禁步骤失败、Git Hook 拦截（`verify` 为失败步骤的真实退出码） |
+| `1` | 检查不通过、越界写入、门禁步骤失败、Git Hook 拦截（`verify` 为失败步骤的真实退出码，超时固定返回 `124`） |
 | `2` | 用法错误、配置解析错误、文件缺失、无效 Git 引用，以及 `hook agent-guard` 的拦截 |
 
 ## 环境变量
@@ -121,5 +121,6 @@ exdevai knowledgebase inbox list | approve <id> | reject <id>                   
 - `EXDEVAI_TICKET=<id 或路径>`：写锁指向的工单；存在多张 `IN_PROGRESS` 工单时必须指定。
 - `EXDEVAI_ALLOW_PUSH=1`：人类放行 `git push`（`pre-push` 与 `agent-guard` 共用）。
 - `EXDEVAI_KNOWLEDGEBASE_DIR=<dir>`：个人填坑库根目录（默认 `~/.exdevai/knowledgebase`）。
+- `EXDEVAI_LOCKS_DIR=<dir>`：`verify` 跨进程资源锁目录（默认 `~/.exdevai/locks`）。
 
 全局参数 `--root <dir>` 可显式指定仓库根（默认沿当前目录向上查找最近的 `.git`，兼容 git worktree）。
