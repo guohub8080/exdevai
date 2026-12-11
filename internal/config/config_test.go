@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guohub8080/exdevai/internal/rules"
 )
@@ -212,55 +213,69 @@ skip_dirs = [
 
 func TestParseErrors(t *testing.T) {
 	cases := map[string]string{
-		"重复键":             "[agents]\nroot_max_lines = 1\nroot_max_lines = 2\n",
-		"重复键（内联表）":        "[verify.go]\nsteps = [ { cmd = \"a\", cmd = \"b\" } ]\n",
-		"重复节头":            "[agents]\n\n[agents]\n",
-		"未闭合双引号":          "[agents]\nsub_max_lines = \"abc\n",
-		"未闭合单引号":          "[agents]\nsub_max_lines = 'abc\n",
-		"未闭合数组":           "[agents]\nskip_dirs = [ \"a\",\n",
-		"未闭合内联表":          "[verify.go]\nsteps = [ { cmd = \"a\" }\n",
-		"未闭合节头":           "[agents\nroot_max_lines = 1\n",
-		"不支持的转义":          "[agents]\nsub_max_lines = \"a\\qb\"\n",
-		"行尾多余内容":          "[agents]\nroot_max_lines = 1 2\n",
-		"数组缺逗号":           "[agents]\nskip_dirs = [ \"a\" \"b\" ]\n",
-		"非法裸值":            "[agents]\nsub_max_lines = abc def\n",
-		"浮点数不受支持":         "[agents]\nroot_max_lines = 1.5\n",
-		"点号键不受支持":         "agents.root_max_lines = 1\n",
-		"三段节头":            "[a.b.c]\nx = 1\n",
-		"顶层键":             "packs = [\"core\"]\n",
-		"未知节":             "[agent]\nroot_max_lines = 1\n",
-		"未知键":             "[agents]\nroot_max_line = 1\n",
-		"verify 缺子节":      "[verify]\nsteps = []\n",
-		"agents 子节":       "[agents.x]\ny = 1\n",
-		"整数类型不符":          "[agents]\nroot_max_lines = \"180\"\n",
-		"布尔类型不符":          "[guards]\nblock_ai_push = 1\n",
-		"负数上限":            "[agents]\nroot_max_lines = -1\n",
-		"数组类型不符":          "[agents]\nskip_dirs = \"a\"\n",
-		"数组元素须为字符串":       "[agents]\nskip_dirs = [ 1 ]\n",
-		"数组元素不能为空":        "[agents]\nskip_dirs = [ \" \" ]\n",
-		"steps 须为数组":      "[verify.go]\nsteps = { cmd = \"a\" }\n",
-		"steps 元素须为内联表":   "[verify.go]\nsteps = [ \"a\" ]\n",
-		"steps 元素缺 cmd":   "[verify.go]\nsteps = [ { dir = \"\" } ]\n",
-		"steps 的 cmd 为空":  "[verify.go]\nsteps = [ { cmd = \"  \" } ]\n",
-		"steps 含未知键":      "[verify.go]\nsteps = [ { cmd = \"a\", timeout = 3 } ]\n",
-		"steps os 非字符串":   "[verify.go]\nsteps = [ { cmd = \"a\", os = 1 } ]\n",
-		"steps os 空串":     "[verify.go]\nsteps = [ { cmd = \"a\", os = \"\" } ]\n",
-		"steps os 空数组":    "[verify.go]\nsteps = [ { cmd = \"a\", os = [] } ]\n",
-		"steps os 数组非字符串": "[verify.go]\nsteps = [ { cmd = \"a\", os = [1] } ]\n",
-		"steps os 未知系统":   "[verify.go]\nsteps = [ { cmd = \"a\", os = \"freebsd\" } ]\n",
-		"steps os 大小写":    "[verify.go]\nsteps = [ { cmd = \"a\", os = \"Windows\" } ]\n",
-		"steps os 重复":     "[verify.go]\nsteps = [ { cmd = \"a\", os = [\"linux\", \"linux\"] } ]\n",
-		"steps os 别名重复":   "[verify.go]\nsteps = [ { cmd = \"a\", os = [\"macos\", \"darwin\"] } ]\n",
-		"rules 未知规则名":     "[guards]\nrules = [\"git_lf\"]\n",
-		"rules 规则名大小写":    "[guards]\nrules = [\"Git-LF\"]\n",
-		"rules 重复勾选":      "[guards]\nrules = [\"git-lf\", \"git-lf\"]\n",
-		"rules 须为数组":      "[guards]\nrules = \"git-lf\"\n",
-		"rules 元素须为字符串":   "[guards]\nrules = [ true ]\n",
-		"rules 元素不能为空":    "[guards]\nrules = [ \"\" ]\n",
-		"rules 元素含空白":     "[guards]\nrules = [ \" git-lf\" ]\n",
-		"target 含未知键":     "[verify.go]\nsteps = []\ntimeout = 3\n",
-		"非法 UTF-8":        "[agents]\nskip_dirs = [ \"\xff\" ]\n",
-		"整数溢出":            "[agents]\nroot_max_lines = 99999999999999999999\n",
+		"重复键":                 "[agents]\nroot_max_lines = 1\nroot_max_lines = 2\n",
+		"重复键（内联表）":            "[verify.go]\nsteps = [ { cmd = \"a\", cmd = \"b\" } ]\n",
+		"重复节头":                "[agents]\n\n[agents]\n",
+		"未闭合双引号":              "[agents]\nsub_max_lines = \"abc\n",
+		"未闭合单引号":              "[agents]\nsub_max_lines = 'abc\n",
+		"未闭合数组":               "[agents]\nskip_dirs = [ \"a\",\n",
+		"未闭合内联表":              "[verify.go]\nsteps = [ { cmd = \"a\" }\n",
+		"未闭合节头":               "[agents\nroot_max_lines = 1\n",
+		"不支持的转义":              "[agents]\nsub_max_lines = \"a\\qb\"\n",
+		"行尾多余内容":              "[agents]\nroot_max_lines = 1 2\n",
+		"数组缺逗号":               "[agents]\nskip_dirs = [ \"a\" \"b\" ]\n",
+		"非法裸值":                "[agents]\nsub_max_lines = abc def\n",
+		"浮点数不受支持":             "[agents]\nroot_max_lines = 1.5\n",
+		"点号键不受支持":             "agents.root_max_lines = 1\n",
+		"三段节头":                "[a.b.c]\nx = 1\n",
+		"顶层键":                 "packs = [\"core\"]\n",
+		"未知节":                 "[agent]\nroot_max_lines = 1\n",
+		"未知键":                 "[agents]\nroot_max_line = 1\n",
+		"verify 缺子节":          "[verify]\nsteps = []\n",
+		"agents 子节":           "[agents.x]\ny = 1\n",
+		"整数类型不符":              "[agents]\nroot_max_lines = \"180\"\n",
+		"布尔类型不符":              "[guards]\nblock_ai_push = 1\n",
+		"负数上限":                "[agents]\nroot_max_lines = -1\n",
+		"数组类型不符":              "[agents]\nskip_dirs = \"a\"\n",
+		"数组元素须为字符串":           "[agents]\nskip_dirs = [ 1 ]\n",
+		"数组元素不能为空":            "[agents]\nskip_dirs = [ \" \" ]\n",
+		"steps 须为数组":          "[verify.go]\nsteps = { cmd = \"a\" }\n",
+		"steps 元素须为内联表":       "[verify.go]\nsteps = [ \"a\" ]\n",
+		"steps 元素缺 cmd":       "[verify.go]\nsteps = [ { dir = \"\" } ]\n",
+		"steps 的 cmd 为空":      "[verify.go]\nsteps = [ { cmd = \"  \" } ]\n",
+		"steps 含未知键":          "[verify.go]\nsteps = [ { cmd = \"a\", unknown = 3 } ]\n",
+		"steps timeout 非串":    "[verify.go]\nsteps = [ { cmd = \"a\", timeout = 3 } ]\n",
+		"steps timeout 非法":    "[verify.go]\nsteps = [ { cmd = \"a\", timeout = \"nope\" } ]\n",
+		"steps timeout 负数":    "[verify.go]\nsteps = [ { cmd = \"a\", timeout = \"-1s\" } ]\n",
+		"steps os 非字符串":       "[verify.go]\nsteps = [ { cmd = \"a\", os = 1 } ]\n",
+		"steps os 空串":         "[verify.go]\nsteps = [ { cmd = \"a\", os = \"\" } ]\n",
+		"steps os 空数组":        "[verify.go]\nsteps = [ { cmd = \"a\", os = [] } ]\n",
+		"steps os 数组非字符串":     "[verify.go]\nsteps = [ { cmd = \"a\", os = [1] } ]\n",
+		"steps os 未知系统":       "[verify.go]\nsteps = [ { cmd = \"a\", os = \"freebsd\" } ]\n",
+		"steps os 大小写":        "[verify.go]\nsteps = [ { cmd = \"a\", os = \"Windows\" } ]\n",
+		"steps os 重复":         "[verify.go]\nsteps = [ { cmd = \"a\", os = [\"linux\", \"linux\"] } ]\n",
+		"steps os 别名重复":       "[verify.go]\nsteps = [ { cmd = \"a\", os = [\"macos\", \"darwin\"] } ]\n",
+		"rules 未知规则名":         "[guards]\nrules = [\"git_lf\"]\n",
+		"rules 规则名大小写":        "[guards]\nrules = [\"Git-LF\"]\n",
+		"rules 重复勾选":          "[guards]\nrules = [\"git-lf\", \"git-lf\"]\n",
+		"rules 须为数组":          "[guards]\nrules = \"git-lf\"\n",
+		"rules 元素须为字符串":       "[guards]\nrules = [ true ]\n",
+		"rules 元素不能为空":        "[guards]\nrules = [ \"\" ]\n",
+		"rules 元素含空白":         "[guards]\nrules = [ \" git-lf\" ]\n",
+		"target 含未知键":         "[verify.go]\nsteps = []\nunknown_key = 3\n",
+		"target lock 非字符串":    "[verify.go]\nlock = 1\nsteps = []\n",
+		"target lock 含路径穿越":   "[verify.go]\nlock = \"../escape\"\nsteps = []\n",
+		"target lock 含大写":     "[verify.go]\nlock = \"Rust\"\nsteps = []\n",
+		"target lock 空串":      "[verify.go]\nlock = \"\"\nsteps = []\n",
+		"target low_priority": "[verify.go]\nlow_priority = \"yes\"\nsteps = []\n",
+		"target timeout 非串":   "[verify.go]\ntimeout = 3\nsteps = []\n",
+		"target timeout 非法":   "[verify.go]\ntimeout = \"abc\"\nsteps = []\n",
+		"target timeout 非正":   "[verify.go]\ntimeout = \"0s\"\nsteps = []\n",
+		"target timeout 负数":   "[verify.go]\ntimeout = \"-5s\"\nsteps = []\n",
+		"target env 非内联表":     "[verify.go]\nenv = [\"A=1\"]\nsteps = []\n",
+		"target env 值非字符串":    "[verify.go]\nenv = { CARGO_BUILD_JOBS = 4 }\nsteps = []\n",
+		"非法 UTF-8":            "[agents]\nskip_dirs = [ \"\xff\" ]\n",
+		"整数溢出":                "[agents]\nroot_max_lines = 99999999999999999999\n",
 	}
 	for name, src := range cases {
 		if _, err := Parse([]byte(src)); err == nil {
@@ -385,5 +400,38 @@ steps = [
 	}
 	if !tgt.Steps[3].MatchesOS("darwin") || !tgt.Steps[3].MatchesOS("linux") || tgt.Steps[3].MatchesOS("windows") {
 		t.Error("os=[darwin, linux] 应匹配 darwin 与 linux、跳过 windows")
+	}
+}
+
+func TestParseVerifyResourceGuard(t *testing.T) {
+	cfg, err := Parse([]byte(`
+[verify.rust]
+lock = "rust-build"
+low_priority = true
+timeout = "10m"
+env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
+steps = [
+  { cmd = "cargo clippy" },
+  { cmd = "cargo test", timeout = "90s" },
+]
+`))
+	if err != nil {
+		t.Fatalf("Parse 报错: %v", err)
+	}
+	tgt, ok := cfg.Target("rust")
+	if !ok {
+		t.Fatal("应找到 verify.rust")
+	}
+	if tgt.Lock != "rust-build" || !tgt.LowPriority || tgt.Timeout != 10*time.Minute {
+		t.Errorf("资源字段解析不符: lock=%q low=%v timeout=%v", tgt.Lock, tgt.LowPriority, tgt.Timeout)
+	}
+	if wantOrder := []string{"CARGO_BUILD_JOBS", "RUST_TEST_THREADS"}; !reflect.DeepEqual(tgt.EnvOrder, wantOrder) {
+		t.Errorf("EnvOrder = %v, 期望 %v", tgt.EnvOrder, wantOrder)
+	}
+	if tgt.Env["CARGO_BUILD_JOBS"] != "4" || tgt.Env["RUST_TEST_THREADS"] != "2" {
+		t.Errorf("Env = %v", tgt.Env)
+	}
+	if len(tgt.Steps) != 2 || tgt.Steps[0].Timeout != 0 || tgt.Steps[1].Timeout != 90*time.Second {
+		t.Errorf("Steps timeout = %+v", tgt.Steps)
 	}
 }

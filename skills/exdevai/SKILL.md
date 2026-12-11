@@ -31,4 +31,6 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 
 - 不执行 `git push`；临时文件放仓库内已忽略的 `dev_temp/`，不写系统临时目录。
 - 只改工单 `writable_paths` 内的文件；`AGENTS.md`、`spec/` 只读。
+- 重型编译 / GPU 测试优先走 `exdevai verify <target>`，按需在 `exdevai.toml` 配置 `lock`（跨进程排队）、`low_priority = true`、`timeout`（超时强杀退出码 124）与 `env`（限并发线程）。
+- 资源边界：`exdevai` 无法硬切驱动层 GPU 算力百分比，也管不到绕过 `verify` 的裸 `cargo` 与 IDE 后台 `rust-analyzer`；遇抢占或卡死时，主动提示用户在 `~/.cargo/config.toml` 限制 `[build] jobs`、隔离 `rust-analyzer` 的 `target-dir`，并用 `lock = "gpu"` + `RUST_TEST_THREADS = "1"` 串行化 GPU 测试。
 - 子命令用法见 `exdevai --help`，内置规则见 `exdevai rules list`。

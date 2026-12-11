@@ -69,6 +69,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   EXDEVAI_ALLOW_PUSH=1         人类放行 git push（pre-push 与 agent-guard 共用）
   EXDEVAI_KNOWLEDGEBASE_DIR=<dir>
                                个人填坑库根目录（默认 ~/.exdevai/knowledgebase）
+  EXDEVAI_LOCKS_DIR=<dir>      verify 跨进程资源锁目录（默认 ~/.exdevai/locks）
 `
 
 var commandUsage = map[string]string{

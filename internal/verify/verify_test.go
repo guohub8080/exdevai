@@ -312,3 +312,138 @@ steps = [
 		}
 	}
 }
+
+func TestMergeEnv(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "CARGO_BUILD_JOBS=16", "KEEP=1"}
+	got := mergeEnv(base, map[string]string{"CARGO_BUILD_JOBS": "4", "RUST_TEST_THREADS": "1"}, []string{"CARGO_BUILD_JOBS", "RUST_TEST_THREADS"})
+	want := "PATH=/usr/bin|KEEP=1|CARGO_BUILD_JOBS=4|RUST_TEST_THREADS=1"
+	if strings.Join(got, "|") != want {
+		t.Errorf("mergeEnv = %q, 期望 %q", strings.Join(got, "|"), want)
+	}
+	if base[1] != "CARGO_BUILD_JOBS=16" {
+		t.Error("mergeEnv 不应修改原切片")
+	}
+}
+
+func TestVerifyEnvAndLowPriority(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写；Windows 优先级与环境变量见 TestMergeEnv")
+	}
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	t.Setenv("EXDEVAI_TEST_JOBS", "99")
+	cfg := mustConfig(t, `
+[verify.rust]
+low_priority = true
+env = { EXDEVAI_TEST_JOBS = "4", EXDEVAI_SECRET = "s3cr3t-value" }
+steps = [
+  { cmd = "echo $EXDEVAI_TEST_JOBS:$EXDEVAI_SECRET" },
+]
+`)
+	var out, errBuf bytes.Buffer
+	var code int
+	var err error
+	procOut, procErr := captureProcess(t, func() { code, err = Run(repo.Root, cfg, "rust", &out, &errBuf) })
+	if err != nil || code != 0 {
+		t.Fatalf("Run = (%d, %v)\nout:\n%s\nerr:\n%s", code, err, out.String(), errBuf.String())
+	}
+	if procOut != "4:s3cr3t-value\n" || procErr != "" {
+		t.Errorf("子进程应收到覆盖后的 env: out=%q err=%q", procOut, procErr)
+	}
+	if !strings.Contains(out.String(), "[INFO] 资源保护: low_priority=true, env=[EXDEVAI_TEST_JOBS, EXDEVAI_SECRET]\n") {
+		t.Errorf("输出应含资源保护摘要:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "s3cr3t-value") {
+		t.Errorf("资源保护日志不得泄露 env 值:\n%s", out.String())
+	}
+}
+
+func TestVerifyTimeoutKillsProcessTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写")
+	}
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	cfg := mustConfig(t, `
+[verify.slow]
+timeout = "10s"
+steps = [
+  { cmd = "sleep 30", timeout = "150ms" },
+  { cmd = "echo never" },
+]
+`)
+	var out, errBuf bytes.Buffer
+	start := time.Now()
+	code, err := Run(repo.Root, cfg, "slow", &out, &errBuf)
+	elapsed := time.Since(start)
+	if err != nil || code != TimeoutExitCode {
+		t.Fatalf("超时应返回 (%d, nil)，实际 (%d, %v)\nout:\n%s\nerr:\n%s", TimeoutExitCode, code, err, out.String(), errBuf.String())
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("超时熔断耗时过长: %v", elapsed)
+	}
+	if !strings.Contains(errBuf.String(), "==> [1] rc=timeout FAILED (") || !strings.Contains(errBuf.String(), "limit=150ms") {
+		t.Errorf("stderr 应含超时失败详情: %q", errBuf.String())
+	}
+	if strings.Contains(out.String(), "[2.") {
+		t.Errorf("超时后不应继续执行后续步骤:\n%s", out.String())
+	}
+}
+
+func TestVerifyLockSerializesConcurrentRuns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写")
+	}
+	locksDir := t.TempDir()
+	t.Setenv(LocksDirEnv, locksDir)
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+
+	var firstOut bytes.Buffer
+	unlock, err := acquireLock("gpu", "holder", repo.Root, &firstOut)
+	if err != nil {
+		t.Fatalf("首次加锁失败: %v", err)
+	}
+	cfg := mustConfig(t, `
+[verify.gpu]
+lock = "gpu"
+steps = [
+  { cmd = "echo got-lock" },
+]
+`)
+	done := make(chan struct{})
+	var out, errBuf bytes.Buffer
+	var code int
+	var runErr error
+	go func() {
+		defer close(done)
+		code, runErr = Run(repo.Root, cfg, "gpu", &out, &errBuf)
+	}()
+
+	// 给等待方一点时间撞到锁并进入阻塞排队，然后释放先持有的锁
+	time.Sleep(120 * time.Millisecond)
+	select {
+	case <-done:
+		unlock()
+		t.Fatal("锁尚未释放时，第二个 verify 不应提前完成")
+	default:
+	}
+	unlock()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("释放锁后等待方未能及时恢复执行")
+	}
+	if runErr != nil || code != 0 {
+		t.Fatalf("排队后的 Run 应成功: (%d, %v)\nout:\n%s\nerr:\n%s", code, runErr, out.String(), errBuf.String())
+	}
+	for _, want := range []string{"[INFO] 等待资源锁 gpu（已被 pid=", "[INFO] 已获取资源锁 gpu"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("输出应含 %q:\n%s", want, out.String())
+		}
+	}
+}

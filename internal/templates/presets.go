@@ -39,6 +39,11 @@ steps = [
 		name:  PresetRust,
 		rules: []string{"rust-no-unwrap"},
 		verifyBlock: `[verify.rust]
+# 按需开启资源防锁死（多 AI 并行、防桌面/GPU 卡死时取消注释）：
+# lock = "rust-build"
+# low_priority = true
+# timeout = "10m"
+# env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
 steps = [
   { cmd = "cargo clippy --all-targets -- -D warnings" },
   { cmd = "cargo test" },

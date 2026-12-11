@@ -19,10 +19,13 @@ import (
 	"github.com/guohub8080/exdevai/internal/gitutil"
 )
 
+// TimeoutExitCode 是步骤超时被强制终止时的退出码（对齐 POSIX timeout(1) 约定）。
+const TimeoutExitCode = 124
+
 // Run 执行 [verify.<target>] 的全部步骤。
 //
 // 返回 (退出码, error)：error 非空表示用法/环境错误（调用方映射为 exit 2）；
-// 否则退出码为 0，或首个失败步骤的真实退出码（后续步骤不再执行）。
+// 否则退出码为 0，或首个失败步骤的真实退出码（超时返回 TimeoutExitCode=124；后续步骤不再执行）。
 func Run(root string, cfg *config.Config, target string, out, errW io.Writer) (int, error) {
 	return runWithOS(root, cfg, target, runtime.GOOS, out, errW)
 }
@@ -42,23 +45,59 @@ func runWithOS(root string, cfg *config.Config, target, goos string, out, errW i
 		return 2, err
 	}
 	fmt.Fprintf(out, "[env] os=%s/%s git=%s\n", goos, runtime.GOARCH, sha)
+	if summary := guardSummary(t); summary != "" {
+		fmt.Fprintf(out, "[INFO] 资源保护: %s\n", summary)
+	}
+	if t.Lock != "" {
+		unlock, err := acquireLock(t.Lock, target, root, out)
+		if err != nil {
+			return 2, err
+		}
+		defer unlock()
+	}
 	for i, step := range t.Steps {
 		if !step.MatchesOS(goos) {
 			fmt.Fprintf(out, "==> [%d. %s] SKIPPED (os=%s, current=%s)\n", i+1, step.Cmd, strings.Join(step.OS, ","), goos)
 			continue
 		}
+		limit := step.Timeout
+		if limit <= 0 {
+			limit = t.Timeout
+		}
 		fmt.Fprintf(out, "==> [%d. %s]\n", i+1, step.Cmd)
-		res, err := runStep(step, root)
+		res, err := runStep(step, root, t, limit, out)
 		if err != nil {
 			return 2, fmt.Errorf("步骤 %d 无法启动: %w", i+1, err)
 		}
 		if res.code != 0 {
-			fmt.Fprintf(errW, "==> [%d] rc=%s FAILED (%s)\n", i+1, res.rcLabel(), formatDuration(res.elapsed))
+			if res.timedOut {
+				fmt.Fprintf(errW, "==> [%d] rc=timeout FAILED (%s, limit=%s)\n", i+1, formatDuration(res.elapsed), res.limit)
+			} else {
+				fmt.Fprintf(errW, "==> [%d] rc=%s FAILED (%s)\n", i+1, res.rcLabel(), formatDuration(res.elapsed))
+			}
 			return res.code, nil
 		}
 		fmt.Fprintf(out, "==> [%d] OK (%s)\n", i+1, formatDuration(res.elapsed))
 	}
 	return 0, nil
+}
+
+// guardSummary 拼接本 target 启用的资源保护摘要（env 仅打印键名、不回显值）。
+func guardSummary(t config.VerifyTarget) string {
+	var parts []string
+	if t.Lock != "" {
+		parts = append(parts, "lock="+t.Lock)
+	}
+	if t.LowPriority {
+		parts = append(parts, "low_priority=true")
+	}
+	if t.Timeout > 0 {
+		parts = append(parts, "timeout="+t.Timeout.String())
+	}
+	if len(t.EnvOrder) > 0 {
+		parts = append(parts, "env=["+strings.Join(t.EnvOrder, ", ")+"]")
+	}
+	return strings.Join(parts, ", ")
 }
 
 // headStamp 返回环境印章用的 HEAD 短 SHA；仓库尚无任何提交时为 "none"。
@@ -85,13 +124,18 @@ func headStamp(root string) (string, error) {
 
 // stepResult 是一步的执行结果。被信号终止的子进程没有退出码：按失败（code=1）处理并以 signal 标注。
 type stepResult struct {
-	code    int
-	elapsed time.Duration
-	signal  bool
+	code     int
+	elapsed  time.Duration
+	signal   bool
+	timedOut bool
+	limit    time.Duration
 }
 
 // rcLabel 返回写入 FAILED 行的退出码文本。
 func (r stepResult) rcLabel() string {
+	if r.timedOut {
+		return "timeout"
+	}
 	if r.signal {
 		return "signal"
 	}
@@ -99,7 +143,7 @@ func (r stepResult) rcLabel() string {
 }
 
 // runStep 执行一条步骤并计时；仅当进程无法启动（环境错误）时返回 error。
-func runStep(step config.Step, root string) (stepResult, error) {
+func runStep(step config.Step, root string, target config.VerifyTarget, limit time.Duration, out io.Writer) (stepResult, error) {
 	start := time.Now()
 	dir, err := stepDir(root, step.Dir)
 	if err != nil {
@@ -107,9 +151,39 @@ func runStep(step config.Step, root string) (stepResult, error) {
 	}
 	cmd := buildCommand(step.Cmd)
 	cmd.Dir = dir
+	if len(target.EnvOrder) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), target.Env, target.EnvOrder)
+	}
+	configureProcess(cmd, target.LowPriority, limit > 0)
 	cmd.Stdout = os.Stdout // 直接继承，不经管道、不缓冲
 	cmd.Stderr = os.Stderr
-	runErr := cmd.Run()
+
+	var runErr error
+	if limit <= 0 && !target.LowPriority {
+		runErr = cmd.Run()
+	} else {
+		if err := cmd.Start(); err != nil {
+			return stepResult{}, err
+		}
+		if target.LowPriority {
+			applyLowPriority(cmd, out)
+		}
+		if limit <= 0 {
+			runErr = cmd.Wait()
+		} else {
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			timer := time.NewTimer(limit)
+			defer timer.Stop()
+			select {
+			case runErr = <-done:
+			case <-timer.C:
+				killProcessTree(cmd)
+				<-done
+				return stepResult{code: TimeoutExitCode, elapsed: time.Since(start), timedOut: true, limit: limit}, nil
+			}
+		}
+	}
 	res := stepResult{elapsed: time.Since(start)}
 	if runErr == nil {
 		return res, nil
@@ -124,6 +198,31 @@ func runStep(step config.Step, root string) (stepResult, error) {
 		return res, nil
 	}
 	return res, runErr
+}
+
+// mergeEnv 在 base 环境变量列表上按 order 覆盖或追加 overrides（Windows 上键名大小写不敏感）。
+func mergeEnv(base []string, overrides map[string]string, order []string) []string {
+	canon := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	drop := make(map[string]bool, len(order))
+	for _, k := range order {
+		drop[canon(k)] = true
+	}
+	out := make([]string, 0, len(base)+len(order))
+	for _, entry := range base {
+		k, _, _ := strings.Cut(entry, "=")
+		if !drop[canon(k)] {
+			out = append(out, entry)
+		}
+	}
+	for _, k := range order {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
 }
 
 func stepDir(root, dir string) (string, error) {

@@ -520,3 +520,39 @@ func TestVerifyStepOSCLI(t *testing.T) {
 		t.Errorf("非法 os 应返回 exit 2: (%d, %q)", code, errOut)
 	}
 }
+
+func TestVerifyResourceGuardCLI(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+	t.Setenv("EXDEVAI_LOCKS_DIR", t.TempDir())
+
+	// 非法 lock 路径穿越按配置错误 exit 2
+	repo.Write(t, "exdevai.toml", "[verify.r]\nlock = \"../bad\"\nsteps = [ { cmd = \"echo hi\" } ]\n")
+	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "r"); code != 2 || !strings.Contains(errOut, "非法锁名") {
+		t.Errorf("非法 lock 应返回 exit 2: (%d, %q)", code, errOut)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// 完整资源保护组合（lock + low_priority + env + timeout）正常通过
+	repo.Write(t, "exdevai.toml", `
+[verify.r]
+lock = "rust-build"
+low_priority = true
+timeout = "5s"
+env = { CARGO_BUILD_JOBS = "2" }
+steps = [ { cmd = "test \"$CARGO_BUILD_JOBS\" = 2" } ]
+`)
+	if code, out, errOut := execCLI("", "--root", repo.Root, "verify", "r"); code != 0 || errOut != "" ||
+		!strings.Contains(out, "[INFO] 已获取资源锁 rust-build") {
+		t.Fatalf("资源保护 verify 应通过: (%d, %q, %q)", code, out, errOut)
+	}
+
+	// 超时返回退出码 124
+	repo.Write(t, "exdevai.toml", "[verify.t]\ntimeout = \"150ms\"\nsteps = [ { cmd = \"sleep 20\" } ]\n")
+	if code, _, errOut := execCLI("", "--root", repo.Root, "verify", "t"); code != 124 || !strings.Contains(errOut, "rc=timeout") {
+		t.Errorf("超时应返回 124 且标明 rc=timeout: (%d, %q)", code, errOut)
+	}
+}

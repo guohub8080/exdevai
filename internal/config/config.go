@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/guohub8080/exdevai/internal/rules"
@@ -53,9 +54,10 @@ type Guards struct {
 
 // Step 是一条门禁命令。
 type Step struct {
-	Cmd string // 命令行；dir 为空时在仓库根执行，相对路径基于仓库根
-	Dir string
-	OS  []string // 可选操作系统白名单（规范化为 GOOS：darwin / linux / windows）；空表示全平台执行
+	Cmd     string // 命令行；dir 为空时在仓库根执行，相对路径基于仓库根
+	Dir     string
+	OS      []string      // 可选操作系统白名单（规范化为 GOOS：darwin / linux / windows）；空表示全平台执行
+	Timeout time.Duration // 可选单步超时（<=0 时继承 VerifyTarget.Timeout）
 }
 
 // NormalizeOS 校验并规范化门禁步骤的 os 名称（严格小写：darwin、macos→darwin、linux、windows）。
@@ -89,8 +91,13 @@ func (s Step) MatchesOS(goos string) bool {
 
 // VerifyTarget 是一个具名门禁目标。
 type VerifyTarget struct {
-	Name  string
-	Steps []Step
+	Name        string
+	Lock        string            // 可选跨进程资源互斥锁名（存 ~/.exdevai/locks/<name>.lock）
+	LowPriority bool              // 可选低优先级运行子进程，防止桌面 UI / GPU 卡死
+	Timeout     time.Duration     // 可选单步默认超时（<=0 表示不限时）
+	Env         map[string]string // 可选额外注入环境变量（覆盖同名继承变量）
+	EnvOrder    []string          // 保留 env 键定义顺序
+	Steps       []Step
 }
 
 // Config 是 exdevai.toml 的完整模型。
@@ -202,8 +209,9 @@ type token struct {
 }
 
 var (
-	intRe   = regexp.MustCompile(`^[+-]?[0-9]+$`)
-	identRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	intRe      = regexp.MustCompile(`^[+-]?[0-9]+$`)
+	identRe    = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	lockNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 )
 
 var punctKind = map[byte]kind{'[': tLBracket, ']': tRBracket, '{': tLBrace, '}': tRBrace, '=': tEqual, ',': tComma, '.': tDot}
@@ -732,26 +740,76 @@ func (t *table) ruleNames(key string) ([]string, error) {
 func (c *Config) mapTarget(name string, t *table) error {
 	target := VerifyTarget{Name: name}
 	for _, k := range t.keys {
-		if k != "steps" {
-			return t.errf(k, "未知配置键 [verify.%s].%s（仅支持 steps）", name, k)
-		}
 		v := t.vals[k]
-		if !v.is("array") {
-			return t.errf(k, "[verify.%s].steps 期望内联表数组，实际为 %s", name, v.describe())
-		}
-		for i, it := range v.arr {
-			if !it.is("inline") {
-				return fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项须为内联表（如 { cmd = \"...\", dir = \"\" }）", it.line, name, i+1)
+		switch k {
+		case "steps":
+			if !v.is("array") {
+				return t.errf(k, "[verify.%s].steps 期望内联表数组，实际为 %s", name, v.describe())
 			}
-			st, err := buildStep(name, i+1, it.tbl)
+			for i, it := range v.arr {
+				if !it.is("inline") {
+					return fmt.Errorf("第 %d 行: [verify.%s].steps 第 %d 项须为内联表（如 { cmd = \"...\", dir = \"\" }）", it.line, name, i+1)
+				}
+				st, err := buildStep(name, i+1, it.tbl)
+				if err != nil {
+					return err
+				}
+				target.Steps = append(target.Steps, st)
+			}
+		case "lock":
+			if !v.is("string") {
+				return t.errf(k, "[verify.%s].lock 期望字符串，实际为 %s", name, v.describe())
+			}
+			if !lockNameRe.MatchString(v.str) {
+				return t.errf(k, "[verify.%s].lock 含非法锁名 %q（须以小写字母或数字开头，仅含小写字母、数字、. _ -，最长 64 字符）", name, v.str)
+			}
+			target.Lock = v.str
+		case "low_priority":
+			var err error
+			target.LowPriority, err = t.boolField(k)
 			if err != nil {
 				return err
 			}
-			target.Steps = append(target.Steps, st)
+		case "timeout":
+			var err error
+			target.Timeout, err = parseDuration(t, k, fmt.Sprintf("[verify.%s].timeout", name))
+			if err != nil {
+				return err
+			}
+		case "env":
+			if !v.is("inline") {
+				return t.errf(k, "[verify.%s].env 期望内联表（如 { KEY = \"VAL\" }），实际为 %s", name, v.describe())
+			}
+			if len(v.tbl.keys) > 0 {
+				target.Env = make(map[string]string, len(v.tbl.keys))
+				target.EnvOrder = make([]string, 0, len(v.tbl.keys))
+				for _, ek := range v.tbl.keys {
+					ev := v.tbl.vals[ek]
+					if !ev.is("string") {
+						return v.tbl.errf(ek, "[verify.%s].env.%s 期望字符串，实际为 %s", name, ek, ev.describe())
+					}
+					target.Env[ek] = ev.str
+					target.EnvOrder = append(target.EnvOrder, ek)
+				}
+			}
+		default:
+			return t.errf(k, "未知配置键 [verify.%s].%s（支持 steps、lock、low_priority、timeout、env）", name, k)
 		}
 	}
 	c.Targets = append(c.Targets, target)
 	return nil
+}
+
+func parseDuration(t *table, key, full string) (time.Duration, error) {
+	v := t.vals[key]
+	if !v.is("string") {
+		return 0, t.errf(key, "%s 期望正时长字符串（如 \"30s\"、\"10m\"），实际为 %s", full, v.describe())
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v.str))
+	if err != nil || d <= 0 {
+		return 0, t.errf(key, "%s 期望正时长字符串（如 \"30s\"、\"10m\"），实际为 %q", full, v.str)
+	}
+	return d, nil
 }
 
 func buildStep(target string, idx int, t *table) (Step, error) {
@@ -774,8 +832,14 @@ func buildStep(target string, idx int, t *table) (Step, error) {
 				return st, err
 			}
 			st.OS = oses
+		case "timeout":
+			d, err := parseDuration(t, k, fmt.Sprintf("[verify.%s].steps 第 %d 项的 timeout", target, idx))
+			if err != nil {
+				return st, err
+			}
+			st.Timeout = d
 		default:
-			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd、dir 与 os）", target, idx, k)
+			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd、dir、os 与 timeout）", target, idx, k)
 		}
 	}
 	if strings.TrimSpace(st.Cmd) == "" {
