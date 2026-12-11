@@ -1,6 +1,6 @@
 ---
 id: core-004-ts-preset
-status: OPEN
+status: READY_FOR_REVIEW
 owner: worker
 base_commit: 6e688d5
 platforms_required:
@@ -77,13 +77,17 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`<sha>`
+- **交付提交**：`c552d55`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| any | `<os>/<arch>` | `<sha>` | `rc=0` | PENDING |
+| any | `darwin/arm64`（交叉编译 windows/amd64、linux/amd64 通过） | `c552d55` | `go vet` + `go test -count=1 ./...` rc=0；`check` rc=0 | PASS |
 
-- **写锁自检**：`exdevai scope` → `rc=?`
-- **待裁决 / 阻塞项**：
-- **建议上游同步的规则或 Spec 变更**：
+- **写锁自检**：`exdevai scope` → `rc=0`（11 个变更路径均在写锁内）
+- **待裁决 / 阻塞项**：无。偏差说明：
+  1. 模板放在 `internal/templates/assets/ts/`（`//go:embed` 只能嵌入包目录内的文件），而非工单字面的 `templates/ts/`，仍在 `internal/**` 白名单内。
+  2. `[verify.ts]` 的命令写成 `npx eslint .` 与 `npx tsc --noEmit`（裸 `eslint` 通常不在 PATH）。
+  3. 已存在的 `exdevai.toml` 不被改写（无 `--force` 时仅打印需手动加入的 `rules` 行与 `[verify.ts]` 块）；`--force` 会整体覆盖为预设版本。
+  4. ts-* 规则用极小扫描器剔除注释与字符串内容；模板字符串 `${}` 内代码不扫描；`import` 类规则保留字符串内容，所以多行字符串里恰好写出 `from 'lodash'` 仍会误报，用行豁免。
+- **建议上游同步的规则或 Spec 变更**：`spec/README.md` 的规则清单加入 7 条 `ts-*` 规则；`init` 增加 `--preset ts` 说明（生成 `eslint.config.js`、启用规则、追加 `[verify.ts]`，已有文件不覆盖）；`usageText` 已同步更新。
