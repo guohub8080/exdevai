@@ -1,6 +1,6 @@
 ---
 id: core-006-verify-resource-guard
-status: OPEN
+status: READY_FOR_REVIEW
 owner: worker
 base_commit: f2f4ffe
 platforms_required:
@@ -69,13 +69,14 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`<sha>`
+- **交付提交**：`ee0e13f`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| any | `<os>/<arch>` | `<sha>` | `rc=0` | PENDING |
+| any | `darwin/arm64`（交叉编译 `windows/amd64`、`linux/amd64` 通过） | `ee0e13f` | `go vet` + `go test -count=1 ./...` rc=0；`check` rc=0 | PASS |
 
-- **写锁自检**：`exdevai scope` → `rc=?`
-- **待裁决 / 阻塞项**：
+- **写锁自检**：`exdevai scope handoffs/active/core-006-verify-resource-guard.md` → `rc=0`（15 个变更路径均落在写锁内）
+- **待裁决 / 阻塞项**：无。实现备注：Unix 侧 `low_priority` 改用纯 Go 标准库 `syscall.Setpriority(PRIO_PROCESS, pid, 10)`（替代外部 `nice`），在受限沙箱被内核拒绝时打印 `[INFO]` 提示并优雅继续，零外部命令依赖且不污染子进程 stderr。
 - **建议上游同步的规则或 Spec 变更**：
+  1. `spec/README.md` 与 `README.md` 补充 `[verify.<target>]` 可选资源保护键 `lock`、`low_priority`、`timeout`、`env` 与单步 `timeout`、超时退出码 `124`、环境变量 `EXDEVAI_LOCKS_DIR` 及诚实边界说明。
