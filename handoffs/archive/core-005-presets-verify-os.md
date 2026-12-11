@@ -1,6 +1,6 @@
 ---
 id: core-005-presets-verify-os
-status: READY_FOR_REVIEW
+status: CLOSED
 owner: worker
 base_commit: 331d983
 platforms_required:

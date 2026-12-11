@@ -57,7 +57,7 @@ rules = []                       # 可选勾选内置局部硬约束（未知或
 [verify.<target>]                # 可定义任意多个目标，如 [verify.docs]、[verify.go]、[verify.all]
 steps = [
   { cmd = "go vet ./...", dir = "" },          # dir 省略或 "" 表示仓库根；相对路径基于仓库根
-  { cmd = "go test -count=1 ./...", dir = "" },
+  { cmd = "go test -count=1 ./...", dir = "", os = ["macos", "linux"] }, # os 可选：单串或数组（darwin/macos/linux/windows），不匹配自动跳过
 ]
 ```
 
@@ -67,7 +67,7 @@ steps = [
 - 节头 `[section]` 与两段节头 `[verify.<target>]`；
 - 标量键值：整数（`180`）、布尔（`true`/`false`）、字符串（双引号/单引号）；
 - 字符串数组：`key = ["a", "b"]`（支持跨多行，允许尾逗号）；
-- 内联表数组（供 `steps` 使用）：`steps = [ { cmd = "...", dir = "..." }, ... ]`（支持跨多行，允许尾逗号，`dir` 可省略）；
+- 内联表数组（供 `steps` 使用）：`steps = [ { cmd = "...", dir = "...", os = "macos" }, ... ]`（支持跨多行，允许尾逗号，`dir` 与 `os` 可省略；`os` 支持单字符串或非空字符串数组）；
 - 重复键、未知节/未知键、或未闭合引号/括号均按配置错误明确报错（exit 2，宁严勿松，防止拼写错误静默放过）。
 
 ---
@@ -82,7 +82,7 @@ steps = [
   - `2`：用法错误 / 配置解析错误 / 文件缺失 / 无效 Git 引用 / **`hook agent-guard` 拦截**（对齐 Claude Code / Antigravity `PreToolUse` 规范：exit 2 拦截工具并将 stderr 反馈给模型）。
 - **输出前缀**：单行清晰前缀 `[OK]` / `[INFO]` / `[FAIL]` / `[ERROR]` / `[BLOCKED]`。
 
-### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset ts] [--force]`
+### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts[,...]] [--force]`
 - 在仓库根幂等初始化：`exdevai.toml`、`handoffs/README.md`、`handoffs/TEMPLATE.md`、`handoffs/active/.gitkeep`、`handoffs/archive/.gitkeep`、`.gitattributes`（`* text=auto eol=lf`，`.bat/.cmd/.ps1` 用 `crlf`）。
 - 若文件已存在且未传 `--force`：**跳过并打印 `[INFO] 已存在，跳过: <path>`，绝不静默覆盖已有文件**。
 - 检查 `.gitignore`：若尚无 `dev_temp/` 行则追加一行 `dev_temp/`。
@@ -90,7 +90,7 @@ steps = [
 - 传入 `--skill` 时：将内置官方 `SKILL.md` 幂等写入目标仓库的 `.agents/skills/exdevai/SKILL.md`，让克隆该仓库的陌生机器 / AI 打开即可发现并学会使用 `exdevai`。
 - 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤45 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动（同时受本仓 `check` 子目录上限约束）。
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
-- 传入 `--preset ts` 时：额外生成内置 TypeScript 约束模板 `eslint.config.js`（flat config，含布尔前缀 `is|has|can|should`、`max-params: ["error", 1]`、`no-restricted-imports` 与 `no-restricted-syntax`），在新建 `exdevai.toml` 中启用全部 7 条 `ts-*` 规则并写入 `[verify.ts]`（`npx eslint .` 与 `npx tsc --noEmit`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动加入的配置；未知预设报错 `exit 2` 且不写入文件。
+- 传入 `--preset <go|rust|py|ts[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（含 `ts` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复或含空项的预设报错 `exit 2` 且不写入文件。
 
 ### 2. `exdevai check [--no-strict-size]`
 依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
@@ -128,7 +128,8 @@ steps = [
 - 从 `exdevai.toml` 读取 `[verify.<target>]` 的 `steps`；未定义该 target 时列出可用 targets 并返回 `2`。
 - 首行固定打印跨平台环境印章：`[env] os=<runtime.GOOS>/<runtime.GOARCH> git=<short-sha>`。
 - 依次执行每条 `step`：
-  - 打印 `==> [序号. cmd]`；
+  - 若配置了 `os` 且当前 `runtime.GOOS` 不命中（`macos` 归一化为 `darwin`）：打印 `==> [序号. cmd] SKIPPED (os=..., current=...)`，跳过目录校验与命令执行（不视为失败，保持步骤序号）；
+  - 否则打印 `==> [序号. cmd]`；
   - 在 `dir`（空为仓库根）中执行命令（macOS/Linux 用 `sh -c`，Windows 用 `cmd /C` 或优先解析常规参数；统一直接继承 `os.Stdout` / `os.Stderr` 不缓冲）；
   - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
 
