@@ -266,13 +266,13 @@ func TestKnowledgebaseDirResolutionCLI(t *testing.T) {
 func TestRulesListCLI(t *testing.T) {
 	// 不带 --root 且位于仓库之外：只有规则表格，没有仓库相关提示
 	chdirTemp(t)
-	names := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap"}
+	names := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import"}
 	code, out, errOut := execCLI("", "rules", "list")
 	if code != 0 || errOut != "" {
 		t.Fatalf("rules list = (%d, %q)", code, errOut)
 	}
 	rows := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	if len(rows) != 7 || rows[0] != "| name | description |" || rows[1] != "|---|---|" {
+	if len(rows) != len(names)+2 || rows[0] != "| name | description |" || rows[1] != "|---|---|" {
 		t.Fatalf("rules list 表格不符:\n%s", out)
 	}
 	for i, name := range names {
@@ -421,7 +421,7 @@ func TestCheckWithRulesCLI(t *testing.T) {
 	// 未知规则名：exit 2 并列出全部合法规则名
 	repo.Write(t, "exdevai.toml", "[guards]\nrules = [\"git-lf\", \"no-such-rule\"]\n")
 	code, out, errOut := run("check")
-	expectUsage(t, "未知规则名", code, out, errOut, "no-such-rule", "git-lf, no-tracked-bin, py-utf8, no-tmp-hardcode, rust-no-unwrap")
+	expectUsage(t, "未知规则名", code, out, errOut, "no-such-rule", "git-lf, no-tracked-bin, py-utf8, no-tmp-hardcode, rust-no-unwrap, ts-no-lodash")
 }
 
 // 命名约束：子命令、别名、环境变量、包名与标识符一律使用全称 knowledgebase，严禁 kb 简拼。
@@ -468,5 +468,18 @@ func TestKnowledgebaseNeverAbbreviated(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInitPresetCLI(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	if code, out, errOut := execCLI("", "--root", repo.Root, "init", "--preset", "ts"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: eslint.config.js") {
+		t.Fatalf("init --preset ts = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, _, errOut := execCLI("", "--root", repo.Root, "init", "--preset", "py"); code == 0 || !strings.Contains(errOut, "未知预设") {
+		t.Errorf("未知预设应失败: (%d, %q)", code, errOut)
+	}
+	if code, _, _ := execCLI("", "--root", repo.Root, "init", "--preset"); code != 2 {
+		t.Errorf("--preset 缺值应为用法错误 exit 2, got %d", code)
 	}
 }

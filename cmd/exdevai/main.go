@@ -31,10 +31,11 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   exdevai [--root <dir>] <子命令> [参数]
 
 子命令:
-  init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]
+  init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset ts] [--force]
         在仓库根幂等初始化治理脚手架（exdevai.toml / handoffs / .gitattributes / Git Hooks）；
         --skill 随仓写入 .agents/skills/exdevai/SKILL.md，--agents 生成极简 AGENTS.md 骨架，
-        --all 等价于 --hooks --skill --agents（激活钩子仍需显式 --activate-hooks）
+        --all 等价于 --hooks --skill --agents（激活钩子仍需显式 --activate-hooks）；
+        --preset ts 追加 eslint.config.js、启用 ts-* 内置规则并写入 [verify.ts]（已有 exdevai.toml 不改动，仅提示）
   check [--no-strict-size]
         执行 5 项机械治理检查（工单格式、验收矩阵、写锁不相交、AGENTS.md 上限、dev_temp 守卫）；
         勾选 guards.rules 后追加第 6 项内置局部硬约束
@@ -71,7 +72,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 `
 
 var commandUsage = map[string]string{
-	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]",
+	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset ts] [--force]",
 	"check":   "用法: exdevai check [--no-strict-size]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target>（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
@@ -328,7 +329,7 @@ func (c *cli) cmdInit(args []string) int {
 	values, positional, err := parseOptions(commandUsage["init"], args, []option{
 		{name: "hooks", boolean: true}, {name: "activate-hooks", boolean: true},
 		{name: "skill", boolean: true}, {name: "agents", boolean: true}, {name: "all", boolean: true},
-		{name: "force", boolean: true},
+		{name: "force", boolean: true}, {name: "preset"},
 	})
 	if err != nil {
 		return cliError(c.stderr, err)
@@ -344,6 +345,7 @@ func (c *cli) cmdInit(args []string) int {
 		Skill:         flagOn(values, "skill") || all,
 		Agents:        flagOn(values, "agents") || all,
 		Force:         flagOn(values, "force"),
+		Preset:        values["preset"],
 	}
 	if err := templates.Init(c.root, opt, c.stdout); err != nil {
 		return cliError(c.stderr, err)

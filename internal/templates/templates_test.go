@@ -351,3 +351,73 @@ func TestInitSkillAgentsDoNotTouchGitConfig(t *testing.T) {
 		t.Errorf("未传 --activate-hooks 时不应改动 git config，core.hooksPath = %q", out)
 	}
 }
+
+func TestInitPresetTS(t *testing.T) {
+	root := t.TempDir()
+	got := runInit(t, root, InitOptions{Preset: PresetTS})
+	for _, rel := range []string{"eslint.config.js", "exdevai.toml"} {
+		if !strings.Contains(got, "[OK] 已创建: "+rel) {
+			t.Errorf("输出应含已创建 %s:\n%s", rel, got)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(root, "exdevai.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		t.Fatalf("预设生成的 exdevai.toml 解析失败: %v\n%s", err, data)
+	}
+	if len(cfg.Guards.Rules) != len(tsRules) || cfg.Guards.Rules[0] != "ts-no-lodash" {
+		t.Errorf("Guards.Rules = %v", cfg.Guards.Rules)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "go,docs,ts" {
+		t.Errorf("targets = %q", got)
+	}
+	tgt, _ := cfg.Target("ts")
+	if len(tgt.Steps) != 2 || tgt.Steps[0].Cmd != "npx eslint ." || tgt.Steps[1].Cmd != "npx tsc --noEmit" {
+		t.Errorf("[verify.ts] steps = %+v", tgt.Steps)
+	}
+	eslint, _ := os.ReadFile(filepath.Join(root, "eslint.config.js"))
+	for _, want := range []string{"naming-convention", `"max-params": ["error", 1]`, "no-restricted-imports", "no-restricted-syntax", "es-toolkit"} {
+		if !strings.Contains(string(eslint), want) {
+			t.Errorf("eslint.config.js 缺少 %q", want)
+		}
+	}
+	if bytes.Contains(eslint, []byte("\r")) {
+		t.Error("eslint.config.js 应为 LF")
+	}
+}
+
+func TestInitPresetTSNeverOverwrites(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "exdevai.toml"), []byte("[guards]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "eslint.config.js"), []byte("// mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := runInit(t, root, InitOptions{Preset: PresetTS})
+	for _, want := range []string{"[INFO] 已存在，跳过: exdevai.toml", "[INFO] 已存在，跳过: eslint.config.js", "预设 ts 未改动已有 exdevai.toml", "[verify.ts]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("输出应含 %q:\n%s", want, got)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "eslint.config.js")); string(b) != "// mine\n" {
+		t.Errorf("已存在的 eslint.config.js 不得被覆盖: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "exdevai.toml")); string(b) != "[guards]\n" {
+		t.Errorf("已存在的 exdevai.toml 不得被改动: %q", b)
+	}
+}
+
+func TestInitUnknownPreset(t *testing.T) {
+	root := t.TempDir()
+	var out bytes.Buffer
+	if err := Init(root, InitOptions{Preset: "py"}, &out); err == nil || !strings.Contains(err.Error(), "未知预设") {
+		t.Errorf("未知预设应报错: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "exdevai.toml")); err == nil {
+		t.Error("未知预设不应写入任何文件")
+	}
+}

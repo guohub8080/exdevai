@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/guohub8080/exdevai/internal/gitutil"
 )
@@ -20,12 +21,16 @@ var embedded embed.FS
 
 // InitOptions 是 exdevai init 的选项。
 type InitOptions struct {
-	Hooks         bool // 生成 .githooks/pre-commit 与 .githooks/pre-push（0755）
-	ActivateHooks bool // 同时写入 git config core.hooksPath .githooks（隐含 Hooks）
-	Skill         bool // 把内置 SKILL.md 随仓写入 .agents/skills/exdevai/SKILL.md
-	Agents        bool // 在仓库根生成极简 AGENTS.md 骨架
-	Force         bool // 覆盖已存在的脚手架文件
+	Hooks         bool   // 生成 .githooks/pre-commit 与 .githooks/pre-push（0755）
+	ActivateHooks bool   // 同时写入 git config core.hooksPath .githooks（隐含 Hooks）
+	Skill         bool   // 把内置 SKILL.md 随仓写入 .agents/skills/exdevai/SKILL.md
+	Agents        bool   // 在仓库根生成极简 AGENTS.md 骨架
+	Force         bool   // 覆盖已存在的脚手架文件
+	Preset        string // 语言预设（目前仅 "ts"）：追加 eslint.config.js、启用 ts-* 规则并写入 [verify.ts]
 }
+
+// PresetTS 是 TypeScript 预设名。
+const PresetTS = "ts"
 
 const (
 	// SkillRel 是项目级 Skill 在目标仓库内的相对路径：克隆该仓库的 AI 打开即可发现。
@@ -49,6 +54,52 @@ func HandoffTemplate() []byte { return asset("handoffs/TEMPLATE.md") }
 // AgentsMD 返回内置的极简通用 AGENTS.md 骨架（assets/AGENTS.md，≤ 45 行），
 // 供新项目冷启动；已有的项目宪法不会被它覆盖。
 func AgentsMD() []byte { return asset("AGENTS.md") }
+
+// tsRules 是 ts 预设启用的内置规则。
+var tsRules = []string{
+	"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+	"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+}
+
+const tsVerifyBlock = `
+# TypeScript 门禁：由 --preset ts 生成
+[verify.ts]
+steps = [
+  { cmd = "npx eslint ." },
+  { cmd = "npx tsc --noEmit" },
+]
+`
+
+// tsRulesLine 返回启用 ts 预设规则的 guards.rules 配置行。
+func tsRulesLine() string {
+	return "rules = [\"" + strings.Join(tsRules, "\", \"") + "\"]   # --preset ts：TypeScript 约束（exdevai rules list 查看）"
+}
+
+// TOMLForPreset 返回 preset 对应的 exdevai.toml：在基础模板上启用预设规则并追加预设的 [verify.*] 节。
+func TOMLForPreset(preset string) ([]byte, error) {
+	if preset == "" {
+		return TOML(), nil
+	}
+	if preset != PresetTS {
+		return nil, fmt.Errorf("未知预设 %q（目前仅支持 ts）", preset)
+	}
+	lines := strings.Split(string(TOML()), "\n")
+	replaced := false
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "# rules = [") {
+			lines[i] = tsRulesLine()
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		return nil, errors.New("内置 exdevai.toml 模板缺少 guards.rules 注释行")
+	}
+	return []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n" + tsVerifyBlock), nil
+}
+
+// ESLintConfigTS 返回 ts 预设的 eslint.config.js。
+func ESLintConfigTS() []byte { return asset("ts/eslint.config.js") }
 
 // PreCommit / PrePush 返回内置 Git Hook 脚本。
 func PreCommit() []byte { return asset("githooks/pre-commit") }
@@ -75,13 +126,20 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 	if opt.ActivateHooks {
 		opt.Hooks = true
 	}
+	toml, err := TOMLForPreset(opt.Preset)
+	if err != nil {
+		return err
+	}
 	files := []scaffold{
-		{"exdevai.toml", TOML(), 0o644},
+		{"exdevai.toml", toml, 0o644},
 		{"handoffs/README.md", HandoffREADME(), 0o644},
 		{"handoffs/TEMPLATE.md", HandoffTemplate(), 0o644},
 		{"handoffs/active/.gitkeep", nil, 0o644},
 		{"handoffs/archive/.gitkeep", nil, 0o644},
 		{".gitattributes", Gitattributes(), 0o644},
+	}
+	if opt.Preset == PresetTS {
+		files = append(files, scaffold{"eslint.config.js", ESLintConfigTS(), 0o644})
 	}
 	if opt.Skill {
 		files = append(files, scaffold{SkillRel, SkillMD(), 0o644})
@@ -101,6 +159,9 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 		switch {
 		case statErr == nil && !opt.Force:
 			fmt.Fprintf(out, "[INFO] 已存在，跳过: %s\n", f.rel)
+			if f.rel == "exdevai.toml" && opt.Preset == PresetTS {
+				fmt.Fprintf(out, "[INFO] 预设 ts 未改动已有 exdevai.toml；请手动在 [guards] 加入 %s，并追加:%s", tsRulesLine(), tsVerifyBlock)
+			}
 			continue
 		case statErr != nil && !errors.Is(statErr, fs.ErrNotExist):
 			return fmt.Errorf("检查 %s: %w", f.rel, statErr)

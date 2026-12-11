@@ -43,6 +43,34 @@ var registry = []Rule{
 		Name:        "rust-no-unwrap",
 		Description: ".rs 非测试代码不得 .unwrap()（排除 tests/、benches/、examples/ 与 #[cfg(test)] 之后；行内 exdevai:allow-unwrap 豁免）",
 	},
+	{
+		Name:        "ts-no-lodash",
+		Description: "TS/JS 禁止 import/require lodash、lodash/*、lodash-es、underscore，改用 es-toolkit（行内 exdevai:allow-ts-no-lodash 豁免）",
+	},
+	{
+		Name:        "ts-no-typeof",
+		Description: "TS/JS 禁止 typeof x === ... 类型判断，改用 es-toolkit/predicate 的 isXxx（行内 exdevai:allow-ts-no-typeof 豁免）",
+	},
+	{
+		Name:        "ts-no-not-isnil",
+		Description: "TS/JS 禁止 !isNil(x)，改用 isNotNil（行内 exdevai:allow-ts-no-not-isnil 豁免）",
+	},
+	{
+		Name:        "ts-no-nullish",
+		Description: "TS/JS 禁止 ?? 与 ??=，改用 es-toolkit/compat 的 defaultTo（行内 exdevai:allow-ts-no-nullish 豁免）",
+	},
+	{
+		Name:        "ts-no-nil-compare",
+		Description: "TS/JS 禁止与 undefined/null 做 ==、===、!=、!== 比较，改用 isNil / isNotNil（行内 exdevai:allow-ts-no-nil-compare 豁免）",
+	},
+	{
+		Name:        "ts-no-undefined-assign",
+		Description: "TS/JS 禁止 = undefined 赋空值，改写 void 0（行内 exdevai:allow-ts-no-undefined-assign 豁免）",
+	},
+	{
+		Name:        "ts-es-toolkit-import",
+		Description: "TS/JS 禁止从根 'es-toolkit' 导入，且 predicate 已有的 isXxx 不得经 compat 导入（行内 exdevai:allow-ts-es-toolkit-import 豁免）",
+	},
 }
 
 // All 按固定顺序返回全部内置规则的副本。
