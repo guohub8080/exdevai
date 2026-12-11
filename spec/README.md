@@ -29,7 +29,7 @@ internal/
 ├── handoff/               # 工单状态机命令（status / new / close）
 ├── hooks/                 # 硬拦截实现（pre-commit / pre-push / agent-guard PreToolUse）
 ├── knowledgebase/         # 柔性个人填坑库（index / search / show / add / inbox；严禁简拼）
-├── rules/                 # 内置按需勾选的局部硬约束（git-lf / no-tracked-bin / py-utf8 / no-tmp-hardcode / rust-no-unwrap）
+├── rules/                 # 内置按需勾选的局部硬约束（git-lf / no-tracked-bin / py-utf8 / no-tmp-hardcode / rust-no-unwrap / ts-*）
 └── templates/             # //go:embed 内置脚手架模板与官方 SKILL.md
 ```
 
@@ -82,7 +82,7 @@ steps = [
   - `2`：用法错误 / 配置解析错误 / 文件缺失 / 无效 Git 引用 / **`hook agent-guard` 拦截**（对齐 Claude Code / Antigravity `PreToolUse` 规范：exit 2 拦截工具并将 stderr 反馈给模型）。
 - **输出前缀**：单行清晰前缀 `[OK]` / `[INFO]` / `[FAIL]` / `[ERROR]` / `[BLOCKED]`。
 
-### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]`
+### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset ts] [--force]`
 - 在仓库根幂等初始化：`exdevai.toml`、`handoffs/README.md`、`handoffs/TEMPLATE.md`、`handoffs/active/.gitkeep`、`handoffs/archive/.gitkeep`、`.gitattributes`（`* text=auto eol=lf`，`.bat/.cmd/.ps1` 用 `crlf`）。
 - 若文件已存在且未传 `--force`：**跳过并打印 `[INFO] 已存在，跳过: <path>`，绝不静默覆盖已有文件**。
 - 检查 `.gitignore`：若尚无 `dev_temp/` 行则追加一行 `dev_temp/`。
@@ -90,6 +90,7 @@ steps = [
 - 传入 `--skill` 时：将内置官方 `SKILL.md` 幂等写入目标仓库的 `.agents/skills/exdevai/SKILL.md`，让克隆该仓库的陌生机器 / AI 打开即可发现并学会使用 `exdevai`。
 - 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤45 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动（同时受本仓 `check` 子目录上限约束）。
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
+- 传入 `--preset ts` 时：额外生成内置 TypeScript 约束模板 `eslint.config.js`（flat config，含布尔前缀 `is|has|can|should`、`max-params: ["error", 1]`、`no-restricted-imports` 与 `no-restricted-syntax`），在新建 `exdevai.toml` 中启用全部 7 条 `ts-*` 规则并写入 `[verify.ts]`（`npx eslint .` 与 `npx tsc --noEmit`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动加入的配置；未知预设报错 `exit 2` 且不写入文件。
 
 ### 2. `exdevai check [--no-strict-size]`
 依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
@@ -112,7 +113,9 @@ steps = [
    - 执行 `git ls-files dev_temp` 必须为空，否则 `[FAIL]` 列出被误跟踪路径。
 6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
    - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB，每条最多打印 50 处）；`git-lf` 直接检查根 `.gitattributes` 工作区文件。
-   - 5 条内置规则：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
+   - 12 条内置规则：
+     - 通用 / 语言基础（5 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
+     - TypeScript / JavaScript（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。
 
 ### 3. `exdevai scope [ticket-id-or-path] [--commits sha1,sha2]`
 - 位置参数与 `EXDEVAI_TICKET` 均支持**工单 id 或路径**；若省略：自动在 `handoffs/active/*.md` 中寻找 `status == IN_PROGRESS` 的工单——恰好 1 张时自动选中；0 张时打印 `[INFO]` 并返回 `0`（方便 `pre-commit` 无活跃工单时放行）；多于 1 张时返回 `2` 并提示显式指定工单或设置 `EXDEVAI_TICKET`。

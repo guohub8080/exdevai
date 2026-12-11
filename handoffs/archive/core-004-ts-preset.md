@@ -1,6 +1,6 @@
 ---
 id: core-004-ts-preset
-status: READY_FOR_REVIEW
+status: CLOSED
 owner: worker
 base_commit: 6e688d5
 platforms_required:

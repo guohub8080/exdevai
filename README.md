@@ -61,7 +61,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 
 | 命令 | 作用 |
 |---|---|
-| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`） |
+| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset ts] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset ts` 额外生成 `eslint.config.js`、启用 7 条 `ts-*` 规则并写入 `[verify.ts]` |
 | `exdevai check [--no-strict-size]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束 |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
 | `exdevai verify <target>` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤：首行打印 `[env] os=<GOOS>/<GOARCH> git=<sha>`，原样透传输出与真实退出码 |
@@ -87,6 +87,13 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]
 | `py-utf8` | `.py` 的内建 `open(...)`（含 `io.open`）未显式 `encoding=` | 二进制模式实参；`exdevai:allow-utf8` |
 | `no-tmp-hardcode` | 代码与脚本硬编码 `/tmp/`、`/private/tmp/`（注释与字符串同样计入） | `*_test.go`、`*.test.ts`、任意层级 `tests/`；`exdevai:allow-tmp` |
 | `rust-no-unwrap` | 非测试 `.rs` 中的 `.unwrap()` | `tests/`、`benches/`、`examples/`、`*_test.rs`、`#[cfg(test)]` 之后；`exdevai:allow-unwrap` |
+| `ts-no-lodash` | TS/JS 导入或 require `lodash` / `lodash/*` / `lodash-es` / `underscore` | 剔除注释；`exdevai:allow-ts-no-lodash` |
+| `ts-no-typeof` | TS/JS 用 `typeof x ===` 做类型判断（类型位置 `typeof foo` 不报） | 剔除注释与字符串；`exdevai:allow-ts-no-typeof` |
+| `ts-no-not-isnil` | TS/JS 写 `!isNil(...)`（改用 `isNotNil`） | 剔除注释与字符串；`exdevai:allow-ts-no-not-isnil` |
+| `ts-no-nullish` | TS/JS 写 `??` / `??=`（改用 `defaultTo`） | 剔除注释与字符串；`exdevai:allow-ts-no-nullish` |
+| `ts-no-nil-compare` | TS/JS 与 `undefined` / `null` 做 `==` / `===` / `!=` / `!==` 比较 | 剔除注释与字符串；`exdevai:allow-ts-no-nil-compare` |
+| `ts-no-undefined-assign` | TS/JS 写 `= undefined` 赋空值（改写 `void 0`；类型 `\| undefined` 不报） | 剔除注释与字符串；`exdevai:allow-ts-no-undefined-assign` |
+| `ts-es-toolkit-import` | TS/JS 从根 `'es-toolkit'` 导入，或经 `es-toolkit/compat` 导入 predicate 已有谓词 | 剔除注释；`exdevai:allow-ts-es-toolkit-import` |
 
 ## 个人填坑库 knowledgebase
 
