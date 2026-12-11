@@ -64,7 +64,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go\|rust\|py\|ts[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts` 逗号组合（如 `rust,ts`），自动启用对应规则与 `[verify.*]`，含 `ts` 时追加 `eslint.config.js` |
 | `exdevai check [--no-strict-size]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束 |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
-| `exdevai verify <target>` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`low_priority`、`timeout`、`env`），原样透传输出与真实退出码（超时返回 `124`） |
+| `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
 | `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] \| close <id-or-path>` | 工单状态机：列表、基于模板签发（`base_commit` 取 HEAD）、归档为 `CLOSED` |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |

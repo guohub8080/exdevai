@@ -1,6 +1,6 @@
 ---
 id: core-007-verify-guard-hardening
-status: READY_FOR_REVIEW
+status: CLOSED
 owner: worker
 base_commit: a96b00d
 platforms_required:
