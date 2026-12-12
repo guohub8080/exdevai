@@ -89,7 +89,7 @@ steps = [
   - `2`：用法错误 / 配置解析错误 / 文件缺失 / 无效 Git 引用 / **`hook agent-guard` 拦截**（对齐 Claude Code / Antigravity `PreToolUse` 规范：exit 2 拦截工具并将 stderr 反馈给模型）。
 - **输出前缀**：单行清晰前缀 `[OK]` / `[INFO]` / `[FAIL]` / `[ERROR]` / `[BLOCKED]`。
 
-### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts[,...]] [--force]`
+### 1. `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts|ts-pkg[,...]] [--force]`
 - 在仓库根幂等初始化：`exdevai.toml`、`handoffs/README.md`、`handoffs/TEMPLATE.md`、`handoffs/active/.gitkeep`、`handoffs/archive/.gitkeep`、`.gitattributes`（`* text=auto eol=lf`，`.bat/.cmd/.ps1` 用 `crlf`）。
 - 若文件已存在且未传 `--force`：**跳过并打印 `[INFO] 已存在，跳过: <path>`，绝不静默覆盖已有文件**。
 - 检查 `.gitignore`：若尚无 `dev_temp/` 行则追加一行 `dev_temp/`。
@@ -97,7 +97,7 @@ steps = [
 - 传入 `--skill` 时：将内置官方 `SKILL.md` 幂等写入目标仓库的 `.agents/skills/exdevai/SKILL.md`，让克隆该仓库的陌生机器 / AI 打开即可发现并学会使用 `exdevai`。
 - 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤45 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动（同时受本仓 `check` 子目录上限约束）。
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
-- 传入 `--preset <go|rust|py|ts[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（含 `ts` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复或含空项的预设报错 `exit 2` 且不写入文件。
+- 传入 `--preset <go|rust|py|ts|ts-pkg[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；其中 `ts` 面向 Web / WebView / 前端应用，`ts-pkg` 仅面向发布的 TypeScript npm 包（在 `ts` 基础上追加 `ts-pkg-verdaccio` 与 `[verify.pack]`，不可与 `ts` 同时指定）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（含 `ts` 或 `ts-pkg` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复、重叠或含空项的预设报错 `exit 2` 且不写入文件。
 
 ### 2. `exdevai check [--no-strict-size] [--all-hits]`
 依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
@@ -121,9 +121,10 @@ steps = [
 6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
    - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB）；命中 `guards.rules_exclude` 任一 glob 的路径不参与文件扫描类规则（`git-lf` 直接检查根 `.gitattributes` 工作区文件，不受 `rules_exclude` 影响）。
    - 默认每条规则最多打印 50 处命中并附 `共 N 处命中` 汇总；传入 `--all-hits` 时输出全部命中不截断（便于存量摸底与清扫）。
-   - 12 条内置规则：
+   - 13 条内置规则：
      - 通用 / 语言基础（5 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
-     - TypeScript / JavaScript（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。
+     - TypeScript / JavaScript 代码约束（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。
+     - TypeScript 包发包规范（1 条，**仅用于 TypeScript npm 包开发 `--preset ts-pkg`，WebView / Web 应用 `--preset ts` 不启用**）：`ts-pkg-verdaccio`（禁非 private `package.json` 写死 `publishConfig.registry`、禁仓库 `.npmrc` 提交认证凭据或写死私有/本地 Verdaccio 源、禁 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 提交跨仓 `link:` 本地依赖；`.npmrc` / `pnpm-*.yaml` 支持行内 `exdevai:allow-ts-pkg-verdaccio` 豁免）。
 
 ### 3. `exdevai scope [ticket-id-or-path] [--commits sha1,sha2]`
 - 位置参数与 `EXDEVAI_TICKET` 均支持**工单 id 或路径**；若省略：自动在 `handoffs/active/*.md` 中寻找 `status == IN_PROGRESS` 的工单——恰好 1 张时自动选中；0 张时打印 `[INFO]` 并返回 `0`（方便 `pre-commit` 无活跃工单时放行）；多于 1 张时返回 `2` 并提示显式指定工单或设置 `EXDEVAI_TICKET`。

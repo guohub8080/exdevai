@@ -30,6 +30,8 @@ func check(name, root string, files []string) ([]Finding, error) {
 		return checkTmpHardcode(root, files)
 	case "rust-no-unwrap":
 		return checkRustUnwrap(root, files)
+	case "ts-pkg-verdaccio":
+		return checkTSPkgVerdaccio(root, files)
 	}
 	if isTSRule(name) {
 		return checkTS(name, root, files)

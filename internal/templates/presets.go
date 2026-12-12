@@ -7,11 +7,13 @@ import (
 )
 
 // 内置语言预设名（可单选或用逗号自由组合，如 --preset rust,ts）。
+// ts 面向 Web / WebView / 前端应用；ts-pkg 面向发布的 TypeScript npm 包（追加 ts-pkg-verdaccio 与 [verify.pack]）。
 const (
-	PresetGo   = "go"
-	PresetRust = "rust"
-	PresetPy   = "py"
-	PresetTS   = "ts"
+	PresetGo    = "go"
+	PresetRust  = "rust"
+	PresetPy    = "py"
+	PresetTS    = "ts"
+	PresetTSPkg = "ts-pkg"
 )
 
 type presetSpec struct {
@@ -70,6 +72,27 @@ steps = [
   { cmd = "npx tsc --noEmit" },
 ]`,
 	},
+	{
+		name: PresetTSPkg,
+		rules: []string{
+			"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+			"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+			"ts-pkg-verdaccio",
+		},
+		verifyBlock: `[verify.ts]
+steps = [
+  { cmd = "npx eslint ." },
+  { cmd = "npx tsc --noEmit" },
+]
+
+# 仅用于 TypeScript npm 包开发（WebView / Web 应用请用 --preset ts，不启用本目标与 ts-pkg-verdaccio）
+# 本地多仓联调走 Verdaccio（http://localhost:4873，路由与凭据只放 ~/.npmrc）：
+#   pnpm publish --registry http://localhost:4873
+[verify.pack]
+steps = [
+  { cmd = "npm pack --dry-run" },
+]`,
+	},
 }
 
 const presetVerifyHeader = `# 跨平台门禁目标：可定义任意多个，用 ` + "`exdevai verify <target>`" + ` 执行
@@ -120,6 +143,9 @@ func ParsePresets(spec string) ([]string, error) {
 		}
 		seen[name] = true
 		out = append(out, name)
+	}
+	if seen[PresetTS] && seen[PresetTSPkg] {
+		return nil, errors.New("预设 ts-pkg 已包含 ts 的全部规则与门禁，请勿同时指定 ts 与 ts-pkg（TS 包仓用 ts-pkg，WebView/Web 应用用 ts）")
 	}
 	return out, nil
 }

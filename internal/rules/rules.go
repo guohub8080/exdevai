@@ -72,6 +72,10 @@ var registry = []Rule{
 		Name:        "ts-es-toolkit-import",
 		Description: "TS/JS 禁止从根 'es-toolkit' 导入，且 predicate 已有的 isXxx 不得经 compat 导入（行内 exdevai:allow-ts-es-toolkit-import 豁免）",
 	},
+	{
+		Name:        "ts-pkg-verdaccio",
+		Description: "TS npm 包本地 Verdaccio 发包规范（仅用于 TS 包开发，WebView/Web 应用勿启用）：禁 package.json 写死 publishConfig.registry、禁 .npmrc 提交凭据或写死私有/本地源、禁提交 link: 本地依赖（行内 exdevai:allow-ts-pkg-verdaccio 豁免）",
+	},
 }
 
 // All 按固定顺序返回全部内置规则的副本。

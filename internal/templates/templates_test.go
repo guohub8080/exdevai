@@ -412,6 +412,43 @@ func TestInitPresetTS(t *testing.T) {
 	}
 }
 
+func TestInitPresetTSPkg(t *testing.T) {
+	root := t.TempDir()
+	got := runInit(t, root, InitOptions{Preset: PresetTSPkg})
+	for _, rel := range []string{"eslint.config.js", "exdevai.toml"} {
+		if !strings.Contains(got, "[OK] 已创建: "+rel) {
+			t.Errorf("输出应含已创建 %s:\n%s", rel, got)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(root, "exdevai.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		t.Fatalf("ts-pkg 生成的 exdevai.toml 解析失败: %v\n%s", err, data)
+	}
+	wantRules := []string{
+		"git-lf", "no-tracked-bin", "no-tmp-hardcode",
+		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+		"ts-pkg-verdaccio",
+	}
+	if !reflect.DeepEqual(cfg.Guards.Rules, wantRules) {
+		t.Errorf("ts-pkg Guards.Rules = %v, 期望 %v", cfg.Guards.Rules, wantRules)
+	}
+	if got := strings.Join(cfg.TargetNames(), ","); got != "docs,ts,pack" {
+		t.Errorf("ts-pkg targets = %q, 期望 docs,ts,pack", got)
+	}
+	packTgt, ok := cfg.Target("pack")
+	if !ok || len(packTgt.Steps) != 1 || packTgt.Steps[0].Cmd != "npm pack --dry-run" {
+		t.Errorf("[verify.pack] steps = %+v", packTgt.Steps)
+	}
+	if !strings.Contains(string(data), "http://localhost:4873") {
+		t.Errorf("ts-pkg exdevai.toml 应提示本地 Verdaccio 地址:\n%s", data)
+	}
+}
+
 func TestInitPresetMulti(t *testing.T) {
 	// 1) Tauri 常见组合：rust,ts
 	root := t.TempDir()
@@ -513,7 +550,8 @@ func TestInitInvalidPresets(t *testing.T) {
 		"尾部空项":  {"rust,", "含空项"},
 		"首部空项":  {",ts", "含空项"},
 		"纯空白":   {"   ", "含空项"},
-		"混合含未知": {"rust,cpp", "未知预设"},
+		"混合含未知":    {"rust,cpp", "未知预设"},
+		"ts与ts-pkg重叠": {"ts,ts-pkg", "已包含 ts"},
 	}
 	for name, tc := range cases {
 		root := t.TempDir()

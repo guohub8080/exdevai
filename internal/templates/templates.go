@@ -26,7 +26,7 @@ type InitOptions struct {
 	Skill         bool   // 把内置 SKILL.md 随仓写入 .agents/skills/exdevai/SKILL.md
 	Agents        bool   // 在仓库根生成极简 AGENTS.md 骨架
 	Force         bool   // 覆盖已存在的脚手架文件
-	Preset        string // 语言预设，支持逗号组合（go / rust / py / ts，如 "rust,ts"）
+	Preset        string // 语言预设，支持逗号组合（go / rust / py / ts / ts-pkg，如 "rust,ts"）
 }
 
 const (
@@ -96,7 +96,7 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 		{"handoffs/archive/.gitkeep", nil, 0o644},
 		{".gitattributes", Gitattributes(), 0o644},
 	}
-	if hasPreset(presets, PresetTS) {
+	if hasPreset(presets, PresetTS) || hasPreset(presets, PresetTSPkg) {
 		files = append(files, scaffold{"eslint.config.js", ESLintConfigTS(), 0o644})
 	}
 	if opt.Skill {

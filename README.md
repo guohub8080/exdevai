@@ -61,7 +61,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 
 | 命令 | 作用 |
 |---|---|
-| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go\|rust\|py\|ts[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts` 逗号组合（如 `rust,ts`），自动启用对应规则与 `[verify.*]`，含 `ts` 时追加 `eslint.config.js` |
+| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go\|rust\|py\|ts\|ts-pkg[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts/ts-pkg` 逗号组合（`ts` 面向 Web/WebView 应用，如 `rust,ts`；`ts-pkg` 仅面向 TypeScript npm 包仓并追加 `ts-pkg-verdaccio` 与 `[verify.pack]`；含 `ts`/`ts-pkg` 时追加 `eslint.config.js`） |
 | `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
 | `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
@@ -95,6 +95,7 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]
 | `ts-no-nil-compare` | TS/JS 与 `undefined` / `null` 做 `==` / `===` / `!=` / `!==` 比较 | 剔除注释与字符串；`exdevai:allow-ts-no-nil-compare` |
 | `ts-no-undefined-assign` | TS/JS 写 `= undefined` 赋空值（改写 `void 0`；类型 `\| undefined` 不报） | 剔除注释与字符串；`exdevai:allow-ts-no-undefined-assign` |
 | `ts-es-toolkit-import` | TS/JS 从根 `'es-toolkit'` 导入，或经 `es-toolkit/compat` 导入 predicate 已有谓词 | 剔除注释；`exdevai:allow-ts-es-toolkit-import` |
+| `ts-pkg-verdaccio` | **仅 TS npm 包开发（WebView/Web 应用勿启用）**：禁非 private `package.json` 写死 `publishConfig.registry`、禁 `.npmrc` 提交凭据或写死私有/本地源、禁 `package.json`/`pnpm-*.yaml` 提交跨仓 `link:` 本地依赖 | `private: true` 豁免 `publishConfig`；`.npmrc`/`pnpm-*.yaml` 行内 `exdevai:allow-ts-pkg-verdaccio` |
 
 ## 个人填坑库 knowledgebase
 

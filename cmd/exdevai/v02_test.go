@@ -267,7 +267,7 @@ func TestKnowledgebaseDirResolutionCLI(t *testing.T) {
 func TestRulesListCLI(t *testing.T) {
 	// 不带 --root 且位于仓库之外：只有规则表格，没有仓库相关提示
 	chdirTemp(t)
-	names := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import"}
+	names := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import", "ts-pkg-verdaccio"}
 	code, out, errOut := execCLI("", "rules", "list")
 	if code != 0 || errOut != "" {
 		t.Fatalf("rules list = (%d, %q)", code, errOut)
@@ -543,12 +543,25 @@ func TestInitPresetCLI(t *testing.T) {
 		{[]string{"--root", repo.Root, "init", "--preset", "java"}, "未知预设"},
 		{[]string{"--root", repo.Root, "init", "--preset", "ts,ts"}, "重复指定预设"},
 		{[]string{"--root", repo.Root, "init", "--preset", "rust,"}, "含空项"},
+		{[]string{"--root", repo.Root, "init", "--preset", "ts,ts-pkg"}, "已包含 ts"},
 		{[]string{"--root", repo.Root, "init", "--preset"}, "需要一个值"},
 	} {
 		code, _, errOut := execCLI("", tc.args...)
 		if code != 2 || !strings.Contains(errOut, tc.want) {
 			t.Errorf("init %v = (%d, %q), 期望 exit 2 且含 %q", tc.args, code, errOut, tc.want)
 		}
+	}
+
+	// 3) ts-pkg 预设：专为 TypeScript npm 包启用 ts-pkg-verdaccio 与 [verify.pack]，且初始化即通过 check
+	pkgRepo := gitutiltest.NewRepo(t)
+	if code, out, errOut := execCLI("", "--root", pkgRepo.Root, "init", "--preset", "ts-pkg"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: eslint.config.js") {
+		t.Fatalf("init --preset ts-pkg = (%d, %q, %q)", code, out, errOut)
+	}
+	pkgRepo.Write(t, "package.json", "{\"name\":\"@guohub8080/demo\",\"version\":\"0.1.0\"}\n")
+	pkgRepo.Git(t, "add", "--", ".")
+	pkgRepo.Git(t, "commit", "-q", "-m", "init ts-pkg")
+	if code, out, errOut := execCLI("", "--root", pkgRepo.Root, "check"); code != 0 || errOut != "" || !strings.Contains(out, "ts-pkg-verdaccio") {
+		t.Fatalf("init --preset ts-pkg 提交后 check 应通过并启用 ts-pkg-verdaccio: (%d, %q, %q)", code, out, errOut)
 	}
 }
 
