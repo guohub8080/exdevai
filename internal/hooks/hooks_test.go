@@ -98,6 +98,23 @@ func TestPreCommit(t *testing.T) {
 		}
 	})
 
+	t.Run("rules_exclude 在 pre-commit 同样生效", func(t *testing.T) {
+		h := newHarness(t)
+		h.cfg.Guards.Rules = []string{"no-tmp-hardcode", "ts-no-nullish"}
+		h.cfg.Guards.RulesExclude = []string{"dist/**", "spec/probes/**"}
+		h.repo.Write(t, "dist/bundle.js", "const x = a ?? '/tmp/b';\n")
+		h.repo.Write(t, "spec/probes/p.sh", "cp a /tmp/b\n")
+		h.repo.Add(t, "dist/bundle.js", "spec/probes/p.sh")
+		if blocked, err := PreCommit(h.opts()); err != nil || blocked {
+			t.Fatalf("匹配 rules_exclude 的暂存文件应放行: (%v, %v)\n%s", blocked, err, h.out.String())
+		}
+		h.repo.Write(t, "src/app.ts", "export const x = a ?? 1;\n")
+		h.repo.Add(t, "src/app.ts")
+		if blocked, err := PreCommit(h.opts()); err != nil || !blocked || !strings.Contains(h.out.String(), "[FAIL] ts-no-nullish: src/app.ts:1:") {
+			t.Fatalf("未排除的源码违规仍应拦截: (%v, %v)\n%s", blocked, err, h.out.String())
+		}
+	})
+
 	t.Run("暂存区在写锁内通过", func(t *testing.T) {
 		h := newHarness(t)
 		ticket := h.repo.Ticket(t, "w-001", "IN_PROGRESS", "cmd/**", "internal/**")

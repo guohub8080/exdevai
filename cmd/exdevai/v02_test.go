@@ -425,6 +425,57 @@ func TestCheckWithRulesCLI(t *testing.T) {
 	expectUsage(t, "未知规则名", code, out, errOut, "no-such-rule", "git-lf, no-tracked-bin, py-utf8, no-tmp-hardcode, rust-no-unwrap, ts-no-lodash")
 }
 
+func TestCheckRulesExcludeAndAllHitsCLI(t *testing.T) {
+	// check -h 应展示 --all-hits
+	if code, out, errOut := execCLI("", "check", "-h"); code != 0 || errOut != "" || !strings.Contains(out, "--all-hits") {
+		t.Fatalf("check -h 应含 --all-hits: (%d, %q, %q)", code, out, errOut)
+	}
+
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, ".gitignore", "dev_temp/\n")
+	repo.Write(t, ".gitattributes", "* text=auto eol=lf\n")
+	repo.Write(t, "dist/bundle.js", "const a = b ?? '/tmp/gen';\n")
+	repo.Write(t, "probes/p.ts", "const c = d ?? 1;\n")
+	repo.Write(t, "exdevai.toml", `
+[guards]
+rules = ["git-lf", "no-tmp-hardcode", "ts-no-nullish"]
+rules_exclude = ["dist/**", "probes/**"]
+`)
+	repo.Commit(t, "seed", ".gitignore", ".gitattributes", "dist/bundle.js", "probes/p.ts", "exdevai.toml")
+	run := func(args ...string) (int, string, string) {
+		return execCLI("", append([]string{"--root", repo.Root}, args...)...)
+	}
+
+	// check 与 hook pre-commit 均尊重 rules_exclude
+	if code, out, errOut := run("check"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] exdevai check 通过 (6/6)") {
+		t.Fatalf("rules_exclude 下 check 应 6/6 通过: (%d, %q, %q)", code, out, errOut)
+	}
+	if code, _, errOut := run("hook", "pre-commit"); code != 0 || errOut != "" {
+		t.Fatalf("rules_exclude 下 hook pre-commit 应放行: (%d, %q)", code, errOut)
+	}
+
+	// 超过 50 处命中：默认截断，--all-hits 输出全部（可与 --no-strict-size 组合）
+	var lines []string
+	for i := 0; i < 55; i++ {
+		lines = append(lines, "export const v = a ?? 1;")
+	}
+	repo.Write(t, "src/many.ts", strings.Join(lines, "\n")+"\n")
+	repo.Add(t, "src/many.ts")
+	code, out, _ := run("check")
+	if code != 1 || strings.Count(out, "[FAIL] ts-no-nullish: src/many.ts:") != 50 || !strings.Contains(out, "共 55 处命中，以上仅显示前 50 处") {
+		t.Fatalf("默认 check 应截断在 50 处: code=%d count=%d\n%s", code, strings.Count(out, "[FAIL] ts-no-nullish: src/many.ts:"), out)
+	}
+	code, out, _ = run("check", "--no-strict-size", "--all-hits")
+	if code != 1 || strings.Count(out, "[FAIL] ts-no-nullish: src/many.ts:") != 55 || !strings.Contains(out, "src/many.ts:55:") || !strings.Contains(out, "共 55 处命中（已全量显示）") {
+		t.Fatalf("check --all-hits 应输出全部 55 处: code=%d count=%d\n%s", code, strings.Count(out, "[FAIL] ts-no-nullish: src/many.ts:"), out)
+	}
+
+	// 非法 rules_exclude glob 按配置错误返回 exit 2
+	repo.Write(t, "exdevai.toml", "[guards]\nrules = [\"ts-no-nullish\"]\nrules_exclude = [\"a/**b\"]\n")
+	code, out, errOut := run("check")
+	expectUsage(t, "非法 rules_exclude glob", code, out, errOut, "非法 glob")
+}
+
 // 命名约束：子命令、别名、环境变量、包名与标识符一律使用全称 knowledgebase，严禁 kb 简拼。
 func TestKnowledgebaseNeverAbbreviated(t *testing.T) {
 	// CLI 不提供任何简拼别名

@@ -184,12 +184,78 @@ func scanTS(name, rel, data, marker string) []Finding {
 	return out
 }
 
-// stripTS 逐行生成两个等长视图：noComment 仅抹掉注释；code 同时把字符串字面量内容抹成空格（保留引号）。
-// 块注释与模板字符串可跨行；单/双引号字符串在行尾强制结束。
+// regexKeywords 是后面紧跟 `/` 时应判定为正则字面量起点（而非除法运算符）的 JS/TS 关键字。
+var regexKeywords = map[string]bool{
+	"return": true, "throw": true, "case": true, "in": true, "instanceof": true,
+	"typeof": true, "void": true, "delete": true, "new": true, "of": true,
+	"yield": true, "await": true, "else": true, "do": true,
+}
+
+func isTSIdentStart(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' || c == '$' || c >= 0x80
+}
+
+func isTSIdentPart(c byte) bool {
+	return isTSIdentStart(c) || '0' <= c && c <= '9'
+}
+
+func isTSASCIIAlpha(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+func isTSRegexPrefixPunct(c byte) bool {
+	switch c {
+	case '=', '(', '[', '{', '}', ',', ';', ':', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>':
+		return true
+	}
+	return false
+}
+
+// scanTSRegex 从 line[start]（必须是 '/'）起向同行扫描 JS/TS 正则字面量，
+// 正确处理 \. 转义与 [...] 字符类（字符类内的 / 不结束正则）。
+// 若同行找到闭合 '/'，返回 (闭合 '/' 下标, 含可选 flags 后的下标, true)；否则遇行尾容错中止返回 ok=false。
+func scanTSRegex(line string, start int) (closeSlash, end int, ok bool) {
+	inClass := false
+	for j := start + 1; j < len(line); {
+		c := line[j]
+		if c == '\\' {
+			if j+1 >= len(line) {
+				return 0, 0, false
+			}
+			j += 2
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			j++
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			j++
+			continue
+		}
+		if c == '/' {
+			k := j + 1
+			for k < len(line) && isTSASCIIAlpha(line[k]) {
+				k++
+			}
+			return j, k, true
+		}
+		j++
+	}
+	return 0, 0, false
+}
+
+// stripTS 逐行生成两个等长视图：noComment 仅抹掉注释；code 同时把字符串与正则字面量内容抹成空格（保留定界符）。
+// 块注释与模板字符串可跨行；单/双引号字符串与正则字面量在行尾容错中止。
 func stripTS(lines []string) (noComment, code []string) {
 	noComment = make([]string, len(lines))
 	code = make([]string, len(lines))
 	inBlock, inTemplate := false, false
+	expectRegex, prevDot := true, false
 	for li, line := range lines {
 		nc := []byte(line)
 		cd := []byte(line)
@@ -197,6 +263,9 @@ func stripTS(lines []string) (noComment, code []string) {
 			for k := from; k < to && k < len(b); k++ {
 				b[k] = ' '
 			}
+		}
+		if !inBlock && !inTemplate {
+			expectRegex, prevDot = true, false
 		}
 		i := 0
 		for i < len(line) {
@@ -219,11 +288,14 @@ func stripTS(lines []string) (noComment, code []string) {
 					i += 2
 				case '`':
 					inTemplate = false
+					expectRegex, prevDot = false, false
 					i++
 				default:
 					cd[i] = ' '
 					i++
 				}
+			case c == ' ' || c == '\t' || c == '\r':
+				i++
 			case c == '/' && i+1 < len(line) && line[i+1] == '/':
 				blank(nc, i, len(line))
 				blank(cd, i, len(line))
@@ -233,8 +305,20 @@ func stripTS(lines []string) (noComment, code []string) {
 				blank(nc, i, i+2)
 				blank(cd, i, i+2)
 				i += 2
+			case c == '/':
+				if expectRegex {
+					if closeSlash, end, ok := scanTSRegex(line, i); ok {
+						blank(cd, i+1, closeSlash)
+						expectRegex, prevDot = false, false
+						i = end
+						continue
+					}
+				}
+				expectRegex, prevDot = true, false
+				i++
 			case c == '`':
 				inTemplate = true
+				prevDot = false
 				i++
 			case c == '\'' || c == '"':
 				j := i + 1
@@ -245,8 +329,38 @@ func stripTS(lines []string) (noComment, code []string) {
 					j++
 				}
 				blank(cd, i+1, j)
+				expectRegex, prevDot = false, false
 				i = j + 1
+			case (c == '+' || c == '-') && i+1 < len(line) && line[i+1] == c:
+				// ++ / -- 之后按除法语义处理，不视作正则起点
+				expectRegex, prevDot = false, false
+				i += 2
+			case isTSIdentStart(c):
+				j := i + 1
+				for j < len(line) && isTSIdentPart(line[j]) {
+					j++
+				}
+				expectRegex = !prevDot && regexKeywords[line[i:j]]
+				prevDot = false
+				i = j
+			case '0' <= c && c <= '9':
+				j := i + 1
+				for j < len(line) && (isTSIdentPart(line[j]) || line[j] == '.') {
+					j++
+				}
+				expectRegex, prevDot = false, false
+				i = j
+			case c == '.':
+				expectRegex, prevDot = false, true
+				i++
+			case c == ')' || c == ']':
+				expectRegex, prevDot = false, false
+				i++
+			case isTSRegexPrefixPunct(c):
+				expectRegex, prevDot = true, false
+				i++
 			default:
+				prevDot = false
 				i++
 			}
 		}

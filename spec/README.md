@@ -53,6 +53,7 @@ require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未�
 block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
 block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
 rules = []                       # 可选勾选内置局部硬约束（未知或重复规则名 exit 2）
+rules_exclude = []               # 可选 POSIX glob 数组：文件扫描类内置规则跳过匹配路径（如 ["dist/**", "spec/semantics/probes/**"]）；非法 glob 报错 exit 2
 
 [verify.<target>]                # 可定义任意多个目标，如 [verify.docs]、[verify.go]、[verify.rust]、[verify.gpu]
 # 以下五项资源保护全部可选，不写零开销、不绑死：
@@ -98,7 +99,7 @@ steps = [
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
 - 传入 `--preset <go|rust|py|ts[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（含 `ts` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复或含空项的预设报错 `exit 2` 且不写入文件。
 
-### 2. `exdevai check [--no-strict-size]`
+### 2. `exdevai check [--no-strict-size] [--all-hits]`
 依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
 1. **工单格式与状态检查**：
    - 检查 `handoffs/TEMPLATE.md`（存在时）与 `handoffs/active/*.md`（跳过 `.` 开头文件）；
@@ -118,7 +119,8 @@ steps = [
    - 检查根 `.gitignore` 包含 `dev_temp` 或 `dev_temp/` 有效规则（忽略注释行）；
    - 执行 `git ls-files dev_temp` 必须为空，否则 `[FAIL]` 列出被误跟踪路径。
 6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
-   - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB，每条最多打印 50 处）；`git-lf` 直接检查根 `.gitattributes` 工作区文件。
+   - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB）；命中 `guards.rules_exclude` 任一 glob 的路径不参与文件扫描类规则（`git-lf` 直接检查根 `.gitattributes` 工作区文件，不受 `rules_exclude` 影响）。
+   - 默认每条规则最多打印 50 处命中并附 `共 N 处命中` 汇总；传入 `--all-hits` 时输出全部命中不截断（便于存量摸底与清扫）。
    - 12 条内置规则：
      - 通用 / 语言基础（5 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
      - TypeScript / JavaScript（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。

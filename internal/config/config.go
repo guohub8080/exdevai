@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/guohub8080/exdevai/internal/glob"
 	"github.com/guohub8080/exdevai/internal/rules"
 )
 
@@ -50,6 +51,7 @@ type Guards struct {
 	BlockAIPush          bool     // hook pre-push / agent-guard 拦截 git push
 	BlockTmpPaths        bool     // hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入 exdevai:allow-tmp
 	Rules                []string // 已启用的内置局部硬约束（check 的第 6 项）；缺省为空 = 不启用、零开销
+	RulesExclude         []string // 可选 POSIX glob 数组：文件扫描类内置规则跳过匹配路径（git-lf 不受影响）
 }
 
 // Step 是一条门禁命令。
@@ -690,6 +692,8 @@ func (c *Config) mapGuards(t *table) error {
 			c.Guards.BlockTmpPaths, err = t.boolField(k)
 		case "rules":
 			c.Guards.Rules, err = t.ruleNames(k)
+		case "rules_exclude":
+			c.Guards.RulesExclude, err = t.excludeGlobs(k)
 		default:
 			return t.errf(k, "未知配置键 guards.%s", k)
 		}
@@ -736,6 +740,25 @@ func (t *table) ruleNames(key string) ([]string, error) {
 		seen[name] = true
 	}
 	return names, nil
+}
+
+// excludeGlobs 解析 guards.rules_exclude：必须是由合法 POSIX glob 组成的字符串数组（空数组等价于省略）。
+func (t *table) excludeGlobs(key string) ([]string, error) {
+	const full = "guards.rules_exclude"
+	pats, err := stringArray(t, key, full)
+	if err != nil {
+		return nil, err
+	}
+	if len(pats) == 0 {
+		return nil, nil
+	}
+	items := t.vals[key].arr
+	for i, pat := range pats {
+		if _, err := glob.Compile(pat); err != nil {
+			return nil, fmt.Errorf("第 %d 行: %s 第 %d 项含非法 glob %q: %v", items[i].line, full, i+1, pat, err)
+		}
+	}
+	return pats, nil
 }
 
 func (c *Config) mapTarget(name string, t *table) error {

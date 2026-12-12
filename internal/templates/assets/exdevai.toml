@@ -12,6 +12,7 @@ require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未�
 block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
 block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
 # rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]   # 按需启用内置局部硬约束（exdevai rules list 查看；不写 = 零开销）
+# rules_exclude = []                                        # 可选 POSIX glob 数组：文件扫描类内置规则跳过匹配路径（如 ["dist/**", "dist-playground/**"]）
 
 # 跨平台门禁目标：可定义任意多个（如 [verify.docs]、[verify.go]、[verify.all]），用 `exdevai verify <target>` 执行
 # 单条 step 可选 dir = "子目录" 与 os = "macos" / ["macos", "linux"]（不匹配的平台自动跳过）

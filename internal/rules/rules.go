@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/guohub8080/exdevai/internal/gitutil"
+	"github.com/guohub8080/exdevai/internal/glob"
 )
 
 // DefaultMaxFindings 是每条规则最多打印的命中数，避免大仓库刷屏。
@@ -129,18 +130,33 @@ func (f Finding) Location() string {
 type Options struct {
 	Root        string
 	Out         io.Writer
-	MaxFindings int // 每条规则最多打印的命中数；<= 0 时取 DefaultMaxFindings
+	MaxFindings int      // 每条规则最多打印的命中数；<= 0 时取 DefaultMaxFindings（AllHits 为 true 时忽略）
+	Exclude     []string // 可选 POSIX glob 数组：文件扫描类规则跳过匹配路径（git-lf 不受影响）
+	AllHits     bool     // true 时打印全部命中不截断，便于老项目全量摸底
 }
 
 // Run 依次执行 enabled 中的规则并打印明细，返回是否全部通过。
-// 规则名应在配置加载阶段校验；遇到未知名按配置错误返回 error。
+// 规则名与 Exclude 模式应在配置加载阶段校验；遇到非法值返回 error。
 func Run(o Options, enabled []string) (bool, error) {
 	if len(enabled) == 0 {
 		return true, nil
 	}
+	excludes, err := glob.CompileAll(o.Exclude)
+	if err != nil {
+		return false, fmt.Errorf("guards.rules_exclude 含非法 glob: %w", err)
+	}
 	files, err := gitutil.TrackedRegularFiles(o.Root)
 	if err != nil {
 		return false, fmt.Errorf("读取已跟踪文件失败: %w", err)
+	}
+	if len(excludes) > 0 {
+		filtered := make([]string, 0, len(files))
+		for _, rel := range files {
+			if !glob.MatchAny(excludes, rel) {
+				filtered = append(filtered, rel)
+			}
+		}
+		files = filtered
 	}
 	max := o.MaxFindings
 	if max <= 0 {
@@ -160,11 +176,17 @@ func Run(o Options, enabled []string) (bool, error) {
 			continue
 		}
 		passed = false
-		for _, f := range findings[:min(len(findings), max)] {
+		limit := len(findings)
+		if !o.AllHits && limit > max {
+			limit = max
+		}
+		for _, f := range findings[:limit] {
 			fmt.Fprintf(o.Out, "[FAIL] %s: %s: %s\n", name, f.Location(), f.Message)
 		}
-		if len(findings) > max {
-			fmt.Fprintf(o.Out, "[FAIL] %s: 共 %d 处命中，以上仅显示前 %d 处\n", name, len(findings), max)
+		if len(findings) > limit {
+			fmt.Fprintf(o.Out, "[FAIL] %s: 共 %d 处命中，以上仅显示前 %d 处\n", name, len(findings), limit)
+		} else if o.AllHits && len(findings) > max {
+			fmt.Fprintf(o.Out, "[FAIL] %s: 共 %d 处命中（已全量显示）\n", name, len(findings))
 		}
 	}
 	if passed {

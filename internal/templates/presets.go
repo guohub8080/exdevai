@@ -185,6 +185,7 @@ func TOMLForPreset(spec string) ([]byte, error) {
 	}
 	head := append([]string(nil), lines[:rulesIdx+1]...)
 	head[rulesIdx] = presetRulesLine(presets, rules)
+	head = append(head, `# rules_exclude = ["dist/**", "dist-playground/**"]   # 可选 POSIX glob：文件扫描类内置规则跳过匹配路径（git-lf 不受影响）`)
 	out := strings.Join(head, "\n") + "\n\n" + presetVerifyHeader + "\n\n" + verifyBlocks + "\n"
 	return []byte(out), nil
 }

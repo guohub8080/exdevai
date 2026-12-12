@@ -62,7 +62,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | 命令 | 作用 |
 |---|---|
 | `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go\|rust\|py\|ts[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts` 逗号组合（如 `rust,ts`），自动启用对应规则与 `[verify.*]`，含 `ts` 时追加 `eslint.config.js` |
-| `exdevai check [--no-strict-size]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束 |
+| `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
 | `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
 | `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] \| close <id-or-path>` | 工单状态机：列表、基于模板签发（`base_commit` 取 HEAD）、归档为 `CLOSED` |
@@ -73,11 +73,12 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 
 ## 内置局部硬约束（按需勾选）
 
-在 `exdevai.toml` 的 `[guards]` 写 `rules = [...]` 即启用，接入 `check`（进而接入 `hook pre-commit`）成为第 6 项；不写或 `[]` 时零开销，`check` 保持 5 项。规则只扫描 `git ls-files` 已跟踪的普通文件，只做字面扫描、不做语义分析，命中输出 `[FAIL] <规则>: <文件>:<行>: …`（每条规则最多 50 处）；填未知规则名按严格配置报错（`exit 2`）并列出全部合法名。
+在 `exdevai.toml` 的 `[guards]` 写 `rules = [...]` 即启用，接入 `check`（进而接入 `hook pre-commit`）成为第 6 项；不写或 `[]` 时零开销，`check` 保持 5 项。规则只扫描 `git ls-files` 已跟踪的普通文件，只做字面扫描、不做语义分析，默认每条规则最多打印 50 处（传 `exdevai check --all-hits` 打印全部命中）；可选 `rules_exclude = [...]` 用 POSIX glob 排除已跟踪构建产物或历史探针路径（对 `git-lf` 不生效，同步生效于 `hook pre-commit`）；填未知规则名或非法 glob 按严格配置报错（`exit 2`）。
 
 ```toml
 [guards]
 rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]
+# rules_exclude = ["dist/**", "dist-playground/**", "spec/semantics/probes/**"]
 ```
 
 | 规则 | 拦截内容 | 排除 / 行内豁免 |

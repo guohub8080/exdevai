@@ -33,6 +33,7 @@ type Options struct {
 	Ticket       string   // 显式指定的工单（id 或路径），优先级最高
 	EnvTicket    string   // EXDEVAI_TICKET
 	NoStrictSize bool     // check：AGENTS.md 超限仅打 [INFO]
+	AllHits      bool     // check：内置规则打印全部命中，不做 50 处截断
 	Commits      []string // scope：显式提交列表
 }
 
@@ -251,7 +252,12 @@ func Check(o Options) (bool, error) {
 	report(step{5, "dev_temp 守卫"}, ok)
 
 	if total == 6 {
-		ok, err := rules.Run(rules.Options{Root: o.Root, Out: o.Out}, o.Cfg.Guards.Rules)
+		ok, err := rules.Run(rules.Options{
+			Root:    o.Root,
+			Out:     o.Out,
+			Exclude: o.Cfg.Guards.RulesExclude,
+			AllHits: o.AllHits,
+		}, o.Cfg.Guards.Rules)
 		if err != nil {
 			return false, err
 		}

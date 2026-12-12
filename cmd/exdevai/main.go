@@ -23,7 +23,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.2.1"
+const Version = "0.3.0"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -36,9 +36,9 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         --skill 随仓写入 .agents/skills/exdevai/SKILL.md，--agents 生成极简 AGENTS.md 骨架，
         --all 等价于 --hooks --skill --agents（激活钩子仍需显式 --activate-hooks）；
         --preset <go|rust|py|ts[,...]> 按需组合语言预设（启用对应规则与 [verify.*]，含 ts 时追加 eslint.config.js；已有 exdevai.toml 不改动，仅提示）
-  check [--no-strict-size]
+  check [--no-strict-size] [--all-hits]
         执行 5 项机械治理检查（工单格式、验收矩阵、写锁不相交、AGENTS.md 上限、dev_temp 守卫）；
-        勾选 guards.rules 后追加第 6 项内置局部硬约束
+        勾选 guards.rules 后追加第 6 项内置局部硬约束（--all-hits 输出全部命中不截断）
   scope [ticket-path] [--commits sha1,sha2]
         校验改动集合（base..HEAD ∪ 工作区）是否全部落在工单 writable_paths 内
   verify <target> [--dir <subdir>] [-- <cmd> [args...]]
@@ -75,7 +75,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
 var commandUsage = map[string]string{
 	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts[,...]] [--force]",
-	"check":   "用法: exdevai check [--no-strict-size]",
+	"check":   "用法: exdevai check [--no-strict-size] [--all-hits]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
 	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] | close <id-or-path>",
@@ -363,7 +363,10 @@ func (c *cli) cmdInit(args []string) int {
 }
 
 func (c *cli) cmdCheck(args []string) int {
-	values, positional, err := parseOptions(commandUsage["check"], args, []option{{name: "no-strict-size", boolean: true}})
+	values, positional, err := parseOptions(commandUsage["check"], args, []option{
+		{name: "no-strict-size", boolean: true},
+		{name: "all-hits", boolean: true},
+	})
 	if err != nil {
 		return cliError(c.stderr, err)
 	}
@@ -376,6 +379,7 @@ func (c *cli) cmdCheck(args []string) int {
 	}
 	opts := c.governanceOptions(cfg)
 	opts.NoStrictSize = flagOn(values, "no-strict-size")
+	opts.AllHits = flagOn(values, "all-hits")
 	ok, err := governance.Check(opts)
 	if err != nil {
 		return cliError(c.stderr, err)

@@ -377,6 +377,37 @@ func TestCheckRulesStep(t *testing.T) {
 	}
 }
 
+func TestCheckRulesExcludeAndAllHits(t *testing.T) {
+	repo := newSandbox(t)
+	repo.Write(t, ".gitattributes", "* text=auto eol=lf\n")
+	repo.Write(t, "dist/bundle.js", "const a = x ?? '/tmp/out';\n")
+	repo.Commit(t, "add dist", ".gitattributes", "dist/bundle.js")
+
+	opts, _, _ := defOpts(repo)
+	opts.Cfg.Guards.Rules = []string{"git-lf", "no-tmp-hardcode", "ts-no-nullish"}
+	opts.Cfg.Guards.RulesExclude = []string{"dist/**"}
+	if ok, err, got := runCheck(&opts); !ok || err != nil || !strings.Contains(got, "[OK] exdevai check 通过 (6/6)") {
+		t.Fatalf("rules_exclude 命中目录内的违规应被跳过: (%v, %v)\n%s", ok, err, got)
+	}
+
+	var lines []string
+	for i := 0; i < 55; i++ {
+		lines = append(lines, "export const v"+string(rune('a'+i%26))+" = x ?? 1;")
+	}
+	repo.Write(t, "src/big.ts", strings.Join(lines, "\n")+"\n")
+	repo.Commit(t, "add big ts", "src/big.ts")
+
+	ok, err, capped := runCheck(&opts)
+	if ok || err != nil || strings.Count(capped, "[FAIL] ts-no-nullish: src/big.ts:") != 50 {
+		t.Fatalf("默认应截断在 50 处: (%v, %v) count=%d", ok, err, strings.Count(capped, "[FAIL] ts-no-nullish: src/big.ts:"))
+	}
+	opts.AllHits = true
+	ok, err, all := runCheck(&opts)
+	if ok || err != nil || strings.Count(all, "[FAIL] ts-no-nullish: src/big.ts:") != 55 {
+		t.Fatalf("AllHits 应输出全部 55 处: (%v, %v) count=%d", ok, err, strings.Count(all, "[FAIL] ts-no-nullish: src/big.ts:"))
+	}
+}
+
 func TestMeasure(t *testing.T) {
 	cases := []struct {
 		in          string

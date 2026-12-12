@@ -340,3 +340,82 @@ func TestMultipleRulesReportIndependently(t *testing.T) {
 		t.Errorf("各规则应互不影响并按启用顺序输出: (%v)\n%s\n期望: %v", ok, got, want)
 	}
 }
+
+func TestRunRulesExclude(t *testing.T) {
+	repo := seedRepo(t, map[string]string{
+		"dist/bundle.js":          "const x = a ?? '/tmp/build';\n",
+		"dist/tool.elf":           "\x7fELF\x02\x01",
+		"probes/legacy/script.py": "open('data.txt')\n",
+		"src/app.ts":              "export const v = x ?? 1;\n",
+	})
+	var out bytes.Buffer
+	ok, err := Run(Options{
+		Root:    repo.Root,
+		Out:     &out,
+		Exclude: []string{"dist/**", "probes/**"},
+	}, []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "ts-no-nullish"})
+	if err != nil || ok {
+		t.Fatalf("Run = (%v, %v)\n%s", ok, err, out.String())
+	}
+	want := []string{"git-lf: .gitattributes", "ts-no-nullish: src/app.ts:1"}
+	if got := failLocations(out.String()); !reflect.DeepEqual(got, want) {
+		t.Errorf("排除后命中位置不符: got=%v, want=%v\n输出:\n%s", got, want, out.String())
+	}
+
+	// 即使把 .gitattributes 或 ** 写进 Exclude，git-lf 仍不受 rules_exclude 影响
+	out.Reset()
+	ok, err = Run(Options{
+		Root:    repo.Root,
+		Out:     &out,
+		Exclude: []string{".gitattributes", "**"},
+	}, []string{"git-lf", "ts-no-nullish"})
+	if err != nil || ok {
+		t.Fatalf("git-lf 应不受 rules_exclude 影响: (%v, %v)\n%s", ok, err, out.String())
+	}
+	if got := failLocations(out.String()); !reflect.DeepEqual(got, []string{"git-lf: .gitattributes"}) {
+		t.Errorf("仅应报 git-lf，实际: %v\n%s", got, out.String())
+	}
+
+	// 非法 exclude glob 直接报错
+	out.Reset()
+	if _, err := Run(Options{Root: repo.Root, Out: &out, Exclude: []string{"a/**b"}}, []string{"ts-no-nullish"}); err == nil {
+		t.Error("非法 Exclude glob 应报错")
+	}
+}
+
+func TestRunAllHits(t *testing.T) {
+	var lines []string
+	for i := 0; i < 60; i++ {
+		lines = append(lines, fmt.Sprintf("let v%d = x%d.unwrap();", i, i))
+	}
+	repo := seedRepo(t, map[string]string{"lib.rs": strings.Join(lines, "\n") + "\n"})
+
+	// 默认（AllHits: false）截断在 DefaultMaxFindings（50）处
+	var capped bytes.Buffer
+	ok, err := Run(Options{Root: repo.Root, Out: &capped}, []string{"rust-no-unwrap"})
+	if err != nil || ok {
+		t.Fatalf("默认 Run = (%v, %v)", ok, err)
+	}
+	if n := strings.Count(capped.String(), "[FAIL] rust-no-unwrap: lib.rs:"); n != DefaultMaxFindings {
+		t.Errorf("默认应截断在 %d 处，实际 %d 处", DefaultMaxFindings, n)
+	}
+	if !strings.Contains(capped.String(), "[FAIL] rust-no-unwrap: 共 60 处命中，以上仅显示前 50 处\n") {
+		t.Errorf("默认截断应输出汇总行:\n%s", capped.String())
+	}
+
+	// AllHits: true 打印全部 60 处不截断
+	var all bytes.Buffer
+	ok, err = Run(Options{Root: repo.Root, Out: &all, AllHits: true}, []string{"rust-no-unwrap"})
+	if err != nil || ok {
+		t.Fatalf("AllHits Run = (%v, %v)", ok, err)
+	}
+	if n := strings.Count(all.String(), "[FAIL] rust-no-unwrap: lib.rs:"); n != 60 {
+		t.Errorf("AllHits 应打印全部 60 处，实际 %d 处", n)
+	}
+	if !strings.Contains(all.String(), "[FAIL] rust-no-unwrap: lib.rs:60:") {
+		t.Errorf("AllHits 应包含第 60 行命中:\n%s", all.String())
+	}
+	if strings.Contains(all.String(), "以上仅显示前") || !strings.Contains(all.String(), "[FAIL] rust-no-unwrap: 共 60 处命中（已全量显示）\n") {
+		t.Errorf("AllHits 汇总行不符:\n%s", all.String())
+	}
+}

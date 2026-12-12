@@ -261,7 +261,14 @@ func TestParseErrors(t *testing.T) {
 		"rules 须为数组":          "[guards]\nrules = \"git-lf\"\n",
 		"rules 元素须为字符串":       "[guards]\nrules = [ true ]\n",
 		"rules 元素不能为空":        "[guards]\nrules = [ \"\" ]\n",
-		"rules 元素含空白":         "[guards]\nrules = [ \" git-lf\" ]\n",
+		"rules 元素含空白":             "[guards]\nrules = [ \" git-lf\" ]\n",
+		"rules_exclude 须为数组":       "[guards]\nrules_exclude = \"dist/**\"\n",
+		"rules_exclude 元素须为字符串":    "[guards]\nrules_exclude = [ 1 ]\n",
+		"rules_exclude 元素不能为空":     "[guards]\nrules_exclude = [ \"\" ]\n",
+		"rules_exclude 含双点段":       "[guards]\nrules_exclude = [ \"../x\" ]\n",
+		"rules_exclude 非法双星":       "[guards]\nrules_exclude = [ \"a/**b\" ]\n",
+		"rules_exclude 前导斜杠":       "[guards]\nrules_exclude = [ \"/dist/**\" ]\n",
+		"rules_exclude 尾部斜杠":       "[guards]\nrules_exclude = [ \"dist/\" ]\n",
 		"target 含未知键":         "[verify.go]\nsteps = []\nunknown_key = 3\n",
 		"target lock 非字符串":    "[verify.go]\nlock = 1\nsteps = []\n",
 		"target lock 含路径穿越":   "[verify.go]\nlock = \"../escape\"\nsteps = []\n",
@@ -437,5 +444,39 @@ steps = [
 	}
 	if len(tgt.Steps) != 2 || tgt.Steps[0].Timeout != 0 || tgt.Steps[1].Timeout != 90*time.Second {
 		t.Errorf("Steps timeout = %+v", tgt.Steps)
+	}
+}
+
+func TestParseGuardsRulesExclude(t *testing.T) {
+	cfg, err := Parse([]byte(`
+[guards]
+rules = ["ts-no-nullish", "no-tmp-hardcode"]
+rules_exclude = [
+  "dist/**",
+  "dist-playground/**",
+  "spec/semantics/probes/**",
+]
+`))
+	if err != nil {
+		t.Fatalf("Parse 报错: %v", err)
+	}
+	want := []string{"dist/**", "dist-playground/**", "spec/semantics/probes/**"}
+	if !reflect.DeepEqual(cfg.Guards.RulesExclude, want) {
+		t.Errorf("RulesExclude = %v, 期望 %v", cfg.Guards.RulesExclude, want)
+	}
+
+	// 空数组等价于未配置
+	empty, err := Parse([]byte("[guards]\nrules_exclude = []\n"))
+	if err != nil {
+		t.Fatalf("空 rules_exclude 报错: %v", err)
+	}
+	if len(empty.Guards.RulesExclude) != 0 {
+		t.Errorf("空 rules_exclude 应为空切片，实际 %v", empty.Guards.RulesExclude)
+	}
+
+	// 多行数组中的非法 glob 应指向具体元素行号
+	_, err = Parse([]byte("[guards]\nrules_exclude = [\n  \"dist/**\",\n  \"a/**b\",\n]\n"))
+	if err == nil || !strings.Contains(err.Error(), "第 4 行") || !strings.Contains(err.Error(), "非法 glob") {
+		t.Errorf("非法 glob 应报精确行号与原因，实际: %v", err)
 	}
 }
