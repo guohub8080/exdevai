@@ -315,6 +315,44 @@ func TestKnowledgebaseBuiltinAndLocalOnlyCLI(t *testing.T) {
 	}
 }
 
+func TestKnowledgebasePublishCLI(t *testing.T) {
+	isolateHome(t)
+	run := func(args ...string) (int, string, string) { return execCLI("", args...) }
+
+	// 用法错误一律 exit 2
+	for name, args := range map[string][]string{
+		"publish 缺 id":          {"knowledgebase", "publish"},
+		"publish 多余 id":         {"knowledgebase", "publish", "a", "b"},
+		"publish 非法 repo":       {"knowledgebase", "publish", "--dry-run", "--repo", "bad", "a"},
+		"publish dry-run 带值":    {"knowledgebase", "publish", "--dry-run=yes", "a"},
+		"publish 非法 id":         {"knowledgebase", "publish", "--dry-run", "../evil"},
+	} {
+		code, out, errOut := run(args...)
+		expectUsage(t, name, code, out, errOut, "用法: exdevai knowledgebase publish")
+	}
+
+	// 本机卡不存在 → exit 2
+	if code, _, errOut := run("knowledgebase", "publish", "--dry-run", "no-such-card"); code != 2 || !strings.Contains(errOut, "本机经验卡不存在") {
+		t.Errorf("缺卡 = (%d, %q)", code, errOut)
+	}
+
+	// 收件箱中合法卡 --inbox --dry-run → exit 0
+	if code, _, errOut := run("knowledgebase", "add", "--id", "clean-card", "--title", "通用卡", "--tags", "go,ci", "--body", "纯通用内容"); code != 0 {
+		t.Fatalf("add 失败: (%d, %q)", code, errOut)
+	}
+	if code, out, errOut := run("knowledgebase", "publish", "--inbox", "--dry-run", "clean-card"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 安检通过（dry-run，未上传）") {
+		t.Errorf("dry-run 通过 = (%d, %q, %q)", code, out, errOut)
+	}
+
+	// 含本机个人路径的卡 → 安检阻断 exit 1（[FAIL]）
+	if code, _, errOut := run("knowledgebase", "add", "--id", "bad-leak", "--title", "含路径卡", "--tags", "win", "--body", `路径 C:\Users\pop\work`, "--direct"); code != 0 {
+		t.Fatalf("add 失败: (%d, %q)", code, errOut)
+	}
+	if code, out, errOut := run("knowledgebase", "publish", "--dry-run", "bad-leak"); code != 1 || !strings.Contains(out, `Users\pop`) || !strings.HasPrefix(errOut, "[FAIL] 安检未通过") {
+		t.Errorf("安检阻断应 exit 1: (%d, %q, %q)", code, out, errOut)
+	}
+}
+
 func TestRulesListCLI(t *testing.T) {
 	// 不带 --root 且位于仓库之外：只有规则表格，没有仓库相关提示
 	chdirTemp(t)

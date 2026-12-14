@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,7 +16,8 @@ var knowledgebaseSubUsage = map[string]string{
 	"show":   "用法: exdevai knowledgebase show [--inbox] [--local-only] [--dir <path>] <id...>",
 	"add": "用法: exdevai knowledgebase add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] " +
 		"[--direct] [--dir <path>]",
-	"inbox": "用法: exdevai knowledgebase inbox <list | approve <id> | reject <id>> [--dir <path>]",
+	"inbox":   "用法: exdevai knowledgebase inbox <list | approve <id> | reject <id>> [--dir <path>]",
+	"publish": "用法: exdevai knowledgebase publish [--inbox] [--repo <owner/name>] [--branch <name>] [--pr] [--dry-run] [--dir <path>] <id>",
 }
 
 // knowledgebaseDirOptions 是全部 knowledgebase 子命令共用的 --dir 选项。
@@ -86,27 +88,53 @@ func (c *cli) cmdKnowledgebase(args []string) int {
 				Body: values["body"], BodyFile: values["body-file"], Direct: flagOn(values, "direct"),
 			})
 		})
+	case "publish":
+		values, positional, err := parseOptions(usage, rest, append([]option{
+			{name: "inbox", boolean: true}, {name: "repo"}, {name: "branch"},
+			{name: "pr", boolean: true}, {name: "dry-run", boolean: true},
+		}, knowledgebaseDirOptions...))
+		if err != nil {
+			return cliError(c.stderr, err)
+		}
+		if len(positional) != 1 {
+			return cliError(c.stderr, errors.New(usage))
+		}
+		return c.finishKnowledgebase(usage, values, func(o knowledgebase.Options) error {
+			return knowledgebase.Publish(context.Background(), o, knowledgebase.PublishOptions{
+				ID:     positional[0],
+				Inbox:  flagOn(values, "inbox"),
+				Repo:   values["repo"],
+				Branch: values["branch"],
+				PR:     flagOn(values, "pr"),
+				DryRun: flagOn(values, "dry-run"),
+			})
+		})
 	default: // inbox
 		return c.cmdKnowledgebaseInbox(rest)
 	}
 }
 
-// finishKnowledgebase 执行一个子命令：包内返回的错误统一映射为 exit 2。
-// 只有入参缺失或格式非法（*knowledgebase.UsageError）才附上用法提示；重名、不存在等状态错误保持原样，不刷屏。
+// finishKnowledgebase 执行一个子命令：安检阻断或远端发布失败（*knowledgebase.PublishError）映射为 exit 1，
+// 其余包内错误映射为 exit 2；只有入参缺失或格式非法（*knowledgebase.UsageError）才附上用法提示。
 func (c *cli) finishKnowledgebase(usage string, values map[string]string, op func(knowledgebase.Options) error) int {
 	var builtin fs.FS
 	if !flagOn(values, "local-only") {
 		builtin = knowledgebase.BuiltinFS()
 	}
 	err := op(knowledgebase.Options{Dir: values["dir"], Out: c.stdout, BuiltinFS: builtin})
+	if err == nil {
+		return 0
+	}
+	var pubErr *knowledgebase.PublishError
+	if errors.As(err, &pubErr) {
+		fmt.Fprintf(c.stderr, "[FAIL] %v\n", err)
+		return 1
+	}
 	var usageErr *knowledgebase.UsageError
 	if errors.As(err, &usageErr) {
 		err = fmt.Errorf("%v（%s）", err, usage)
 	}
-	if err != nil {
-		return cliError(c.stderr, err)
-	}
-	return 0
+	return cliError(c.stderr, err)
 }
 
 // cmdKnowledgebaseInbox 实现收件箱审阅：list（同 index --inbox）、approve <id>（原子入库）、reject <id>（删除）。

@@ -68,7 +68,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] \| close <id-or-path>` | 工单状态机：列表、基于模板签发（`base_commit` 取 HEAD）、归档为 `CLOSED` |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
-| `exdevai knowledgebase index \| search \| show \| add \| inbox` | 柔性填坑库：内置共享卡（开箱即用）+ 本机增量覆盖（`--local-only` 只看本机），支持目录、检索、阅读、投递与收件箱审阅（可在任意目录运行） |
+| `exdevai knowledgebase index \| search \| show \| add \| inbox \| publish` | 柔性填坑库：内置共享卡（开箱即用）+ 本机增量覆盖（`--local-only` 只看本机），支持目录、检索、阅读、投递、审阅与 `publish` 一键过安检上传共享库（可在任意目录运行） |
 | `exdevai skill print \| install [--dir <path>] [--force]` | 内置官方 Skill：原样输出 / 安装到 `~/.agents/skills/exdevai` |
 
 ## 内置局部硬约束（按需勾选）
@@ -125,7 +125,7 @@ exdevai knowledgebase search rust sccache                    # 关键词命中 i
 exdevai knowledgebase show rust-multi-agent-build-tuning     # 打印全文；--inbox 查本机收件箱，--local-only 只查本机
 exdevai knowledgebase add --title "…" --tags "go,windows" --body "现象 / 根因 / 避坑做法"   # 默认进本机 inbox/ 待人工审阅
 exdevai knowledgebase inbox list | approve <id> | reject <id>                              # 审阅：入本机正式区或删除
-# 本机沉淀出高价值通用卡后，脱敏放进 internal/knowledgebase/builtin/<id>.md 发版即可全端共享
+exdevai knowledgebase publish [--inbox] [--dry-run] [--pr] [--repo owner/name] <id>        # 一键安检并上传到远程共享库（复用 GITHUB_TOKEN 或 gh auth token，无需克隆本仓）
 ```
 
 ## 退出码
@@ -141,6 +141,7 @@ exdevai knowledgebase inbox list | approve <id> | reject <id>                   
 - `EXDEVAI_TICKET=<id 或路径>`：写锁指向的工单；存在多张 `IN_PROGRESS` 工单时必须指定。
 - `EXDEVAI_ALLOW_PUSH=1`：人类放行 `git push`（`pre-push` 与 `agent-guard` 共用）。
 - `EXDEVAI_KNOWLEDGEBASE_DIR=<dir>`：个人填坑库根目录（默认 `~/.exdevai/knowledgebase`）。
+- `EXDEVAI_SHARED_REPO=<owner/name>`：`knowledgebase publish` 默认目标共享仓库（默认 `guohub8080/exdevai`）。
 - `EXDEVAI_LOCKS_DIR=<dir>`：`verify` 跨进程资源锁目录（默认 `~/.exdevai/locks`）。
 
 全局参数 `--root <dir>` 可显式指定仓库根（默认沿当前目录向上查找最近的 `.git`，兼容 git worktree）。

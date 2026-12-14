@@ -23,7 +23,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -48,8 +48,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         工单状态机：列表 / 签发 / 归档
   hook pre-commit | pre-push | agent-guard
         硬拦截钩子：暂存区写锁 / 禁止 AI git push / Agent PreToolUse 守卫
-  knowledgebase index | search | show | add | inbox
-        柔性填坑库：内置共享经验卡 + 本机增量覆盖（默认 ~/.exdevai/knowledgebase，支持 --local-only 只看本机）
+  knowledgebase index | search | show | add | inbox | publish
+        柔性填坑库：内置共享经验卡 + 本机增量覆盖（默认 ~/.exdevai/knowledgebase，支持 --local-only 与 publish 一键上传共享库）
   rules list
         表格打印全部内置局部硬约束（在 exdevai.toml 的 [guards] 用 rules = [...] 按需勾选）
   skill print | install [--dir <path>] [--force]
@@ -70,6 +70,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   EXDEVAI_ALLOW_PUSH=1         人类放行 git push（pre-push 与 agent-guard 共用）
   EXDEVAI_KNOWLEDGEBASE_DIR=<dir>
                                个人填坑库根目录（默认 ~/.exdevai/knowledgebase）
+  EXDEVAI_SHARED_REPO=<owner/name>
+                               knowledgebase publish 的目标共享仓库（默认 guohub8080/exdevai）
   EXDEVAI_LOCKS_DIR=<dir>      verify 跨进程资源锁目录（默认 ~/.exdevai/locks）
 `
 
@@ -81,7 +83,8 @@ var commandUsage = map[string]string{
 	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] | close <id-or-path>",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
-		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>>",
+		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>> | " +
+		"publish [--inbox] [--repo <owner/name>] [--branch <name>] [--pr] [--dry-run] <id>",
 	"rules": "用法: exdevai rules list",
 	"skill": "用法: exdevai skill print | install [--dir <path>] [--force]",
 }

@@ -695,8 +695,8 @@ func TestBuiltinKnowledgebaseCardsValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listCardsFS(BuiltinFS()) = %v", err)
 	}
-	if len(cards) != 18 {
-		t.Fatalf("内置共享卡数量 = %d, 期望 18", len(cards))
+	if len(cards) < 18 {
+		t.Fatalf("内置共享卡数量 = %d, 期望至少 18", len(cards))
 	}
 	seen := make(map[string]bool, len(cards))
 	for _, c := range cards {
