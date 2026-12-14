@@ -267,7 +267,13 @@ func TestKnowledgebaseDirResolutionCLI(t *testing.T) {
 func TestRulesListCLI(t *testing.T) {
 	// 不带 --root 且位于仓库之外：只有规则表格，没有仓库相关提示
 	chdirTemp(t)
-	names := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import", "ts-pkg-verdaccio"}
+	names := []string{
+		"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap",
+		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+		"ts-pkg-no-publish-registry", "ts-pkg-no-npmrc-registry", "ts-pkg-no-link",
+		"ts-pkg-verdaccio", "ts-pkg-verdaccio-probe",
+	}
 	code, out, errOut := execCLI("", "rules", "list")
 	if code != 0 || errOut != "" {
 		t.Fatalf("rules list = (%d, %q)", code, errOut)
@@ -560,8 +566,11 @@ func TestInitPresetCLI(t *testing.T) {
 	pkgRepo.Write(t, "package.json", "{\"name\":\"@guohub8080/demo\",\"version\":\"0.1.0\"}\n")
 	pkgRepo.Git(t, "add", "--", ".")
 	pkgRepo.Git(t, "commit", "-q", "-m", "init ts-pkg")
-	if code, out, errOut := execCLI("", "--root", pkgRepo.Root, "check"); code != 0 || errOut != "" || !strings.Contains(out, "ts-pkg-verdaccio") {
-		t.Fatalf("init --preset ts-pkg 提交后 check 应通过并启用 ts-pkg-verdaccio: (%d, %q, %q)", code, out, errOut)
+	if code, out, errOut := execCLI("", "--root", pkgRepo.Root, "check"); code != 0 || errOut != "" || !strings.Contains(out, "ts-pkg-verdaccio") || !strings.Contains(out, "项目自选规范: ts-pkg, verdaccio-local") {
+		t.Fatalf("init --preset ts-pkg 提交后 check 应通过并启用 ts-pkg-verdaccio 与项目自选规范: (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, errOut := execCLI("", "--root", pkgRepo.Root, "rules", "list"); code != 0 || errOut != "" || !strings.Contains(out, "当前仓库自选规范: ts-pkg, verdaccio-local") {
+		t.Fatalf("rules list 应展示项目自选规范: (%d, %q, %q)", code, out, errOut)
 	}
 }
 

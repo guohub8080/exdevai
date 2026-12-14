@@ -18,7 +18,7 @@ import (
 const maxTextBytes = 16 << 20
 
 // check 按规则名扫描已跟踪文件；未知规则名属于配置错误（配置加载阶段已校验）。
-func check(name, root string, files []string) ([]Finding, error) {
+func check(name, root string, files []string, rc RuleConfig, out io.Writer) ([]Finding, error) {
 	switch name {
 	case "git-lf":
 		return checkGitLF(root)
@@ -30,8 +30,16 @@ func check(name, root string, files []string) ([]Finding, error) {
 		return checkTmpHardcode(root, files)
 	case "rust-no-unwrap":
 		return checkRustUnwrap(root, files)
+	case "ts-pkg-no-publish-registry":
+		return checkTSPkgPublishRegistry(root, files)
+	case "ts-pkg-no-npmrc-registry":
+		return checkTSPkgNpmrcRegistry(root, files)
+	case "ts-pkg-no-link":
+		return checkTSPkgLink(root, files)
 	case "ts-pkg-verdaccio":
 		return checkTSPkgVerdaccio(root, files)
+	case "ts-pkg-verdaccio-probe":
+		return checkTSPkgVerdaccioProbe(rc, out)
 	}
 	if isTSRule(name) {
 		return checkTS(name, root, files)
@@ -236,7 +244,7 @@ func checkPyUTF8(root string, files []string) ([]Finding, error) {
 
 // tmpHardcodeExts 是 no-tmp-hardcode 扫描的代码与脚本扩展名。
 var tmpHardcodeExts = map[string]bool{
-	".go": true, ".py": true, ".ts": true, ".mts": true, ".js": true, ".mjs": true, ".rs": true, ".sh": true,
+	".go": true, ".py": true, ".ts": true, ".mts": true, ".js": true, ".mjs": true, ".rs": true, ".sh": true, ".swift": true,
 }
 
 // tmpNeedles 是被禁止硬编码的系统临时目录前缀（检测器自身的模式串，以行内标记豁免）。

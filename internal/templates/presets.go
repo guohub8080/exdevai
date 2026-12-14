@@ -85,9 +85,11 @@ steps = [
   { cmd = "npx tsc --noEmit" },
 ]
 
-# 仅用于 TypeScript npm 包开发（WebView / Web 应用请用 --preset ts，不启用本目标与 ts-pkg-verdaccio）
+# 仅用于 TypeScript npm 包开发（WebView / Web 应用请用 --preset ts，不启用本目标与 ts-pkg-*）
 # 本地多仓联调走 Verdaccio（http://localhost:4873，路由与凭据只放 ~/.npmrc）：
 #   pnpm publish --registry http://localhost:4873
+# 如需在本地 exdevai check 时顺带探测 Verdaccio 存活与 ~/.npmrc，可在 guards.rules 追加 "ts-pkg-verdaccio-probe"（CI 自动跳过）
+# 也可按需拆选原子规则：ts-pkg-no-publish-registry / ts-pkg-no-npmrc-registry / ts-pkg-no-link，或用 [rules.<name>] 限定目录
 [verify.pack]
 steps = [
   { cmd = "npm pack --dry-run" },
@@ -212,6 +214,10 @@ func TOMLForPreset(spec string) ([]byte, error) {
 	head := append([]string(nil), lines[:rulesIdx+1]...)
 	head[rulesIdx] = presetRulesLine(presets, rules)
 	head = append(head, `# rules_exclude = ["dist/**", "dist-playground/**"]   # 可选 POSIX glob：文件扫描类内置规则跳过匹配路径（git-lf 不受影响）`)
-	out := strings.Join(head, "\n") + "\n\n" + presetVerifyHeader + "\n\n" + verifyBlocks + "\n"
+	prefix := ""
+	if hasPreset(presets, PresetTSPkg) {
+		prefix = "[project]\nconventions = [\"ts-pkg\", \"verdaccio-local\"]\n\n"
+	}
+	out := prefix + strings.Join(head, "\n") + "\n\n" + presetVerifyHeader + "\n\n" + verifyBlocks + "\n"
 	return []byte(out), nil
 }

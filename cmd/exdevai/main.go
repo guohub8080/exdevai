@@ -23,7 +23,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.3.1"
+const Version = "0.4.0"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -31,10 +31,10 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   exdevai [--root <dir>] <子命令> [参数]
 
 子命令:
-  init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts|ts-pkg[,...]] [--force]
+  init [--hooks] [--activate-hooks] [--skill] [--agents] [--spec] [--all] [--preset go|rust|py|ts|ts-pkg[,...]] [--force]
         在仓库根幂等初始化治理脚手架（exdevai.toml / handoffs / .gitattributes / Git Hooks）；
-        --skill 随仓写入 .agents/skills/exdevai/SKILL.md，--agents 生成极简 AGENTS.md 骨架，
-        --all 等价于 --hooks --skill --agents（激活钩子仍需显式 --activate-hooks）；
+        --skill 随仓写入 .agents/skills/exdevai/SKILL.md，--agents 生成极简 AGENTS.md 骨架，--spec 生成极简 spec/README.md 规格骨架，
+        --all 等价于 --hooks --skill --agents --spec（激活钩子仍需显式 --activate-hooks）；
         --preset <go|rust|py|ts|ts-pkg[,...]> 按需组合语言预设（ts 面向 Web/WebView 应用，ts-pkg 面向 TypeScript npm 包并追加 Verdaccio 发包规范与 [verify.pack]；含 ts/ts-pkg 时追加 eslint.config.js；已有 exdevai.toml 不改动，仅提示）
   check [--no-strict-size] [--all-hits]
         执行 5 项机械治理检查（工单格式、验收矩阵、写锁不相交、AGENTS.md 上限、dev_temp 守卫）；
@@ -74,7 +74,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 `
 
 var commandUsage = map[string]string{
-	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go|rust|py|ts|ts-pkg[,...]] [--force]",
+	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--spec] [--all] [--preset go|rust|py|ts|ts-pkg[,...]] [--force]",
 	"check":   "用法: exdevai check [--no-strict-size] [--all-hits]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
@@ -337,7 +337,7 @@ func boolCode(ok bool) int {
 func (c *cli) cmdInit(args []string) int {
 	values, positional, err := parseOptions(commandUsage["init"], args, []option{
 		{name: "hooks", boolean: true}, {name: "activate-hooks", boolean: true},
-		{name: "skill", boolean: true}, {name: "agents", boolean: true}, {name: "all", boolean: true},
+		{name: "skill", boolean: true}, {name: "agents", boolean: true}, {name: "spec", boolean: true}, {name: "all", boolean: true},
 		{name: "force", boolean: true}, {name: "preset"},
 	})
 	if err != nil {
@@ -346,13 +346,14 @@ func (c *cli) cmdInit(args []string) int {
 	if len(positional) > 0 {
 		return cliError(c.stderr, fmt.Errorf("init 不接受位置参数 %q（%s）", positional[0], commandUsage["init"]))
 	}
-	// --all 等价于 --hooks --skill --agents；不隐含 --activate-hooks，改动 git config 必须显式要求
+	// --all 等价于 --hooks --skill --agents --spec；不隐含 --activate-hooks，改动 git config 必须显式要求
 	all := flagOn(values, "all")
 	opt := templates.InitOptions{
 		Hooks:         flagOn(values, "hooks") || flagOn(values, "activate-hooks") || all,
 		ActivateHooks: flagOn(values, "activate-hooks"),
 		Skill:         flagOn(values, "skill") || all,
 		Agents:        flagOn(values, "agents") || all,
+		Spec:          flagOn(values, "spec") || all,
 		Force:         flagOn(values, "force"),
 		Preset:        values["preset"],
 	}

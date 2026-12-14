@@ -12,14 +12,14 @@ go install github.com/guohub8080/exdevai/cmd/exdevai@latest
 exdevai skill install                  # 全局：~/.agents/skills/exdevai/SKILL.md
 npx skills add -g guohub8080/exdevai  # 也可以用外部安装器全局安装（去掉 -g 只装进当前项目；免交互加 -y）
 
-# 3. 任意项目接入：脚手架 + 项目级 Skill + AGENTS.md 骨架 + Git Hooks
+# 3. 任意项目接入：脚手架 + 项目级 Skill + AGENTS.md / spec/README.md 骨架 + Git Hooks
 cd your-repo && exdevai init --all --activate-hooks
 # 提交脚手架：全新仓库必须先有首个提交，handoff new 才能取到 HEAD 作为工单的 base_commit
-git add exdevai.toml handoffs .gitattributes .gitignore .agents AGENTS.md .githooks && git commit -m "chore: 接入 exdevai"
+git add exdevai.toml handoffs .gitattributes .gitignore .agents AGENTS.md spec .githooks && git commit -m "chore: 接入 exdevai"
 exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 ```
 
-`init` 生成 `exdevai.toml`（未写的键使用内置默认值）、`handoffs/`（工单协议与模板）、`.gitattributes`、`.githooks/`、项目级 Skill 与 `AGENTS.md` 骨架，并在 `.gitignore` 追加 `dev_temp/`；已存在的文件一律跳过，绝不覆盖。老仓库的工作区若有其他未提交改动，提交脚手架时只 `git add` 上面列出的路径。其他平台自行交叉编译：`GOOS=windows GOARCH=amd64 go build -o exdevai.exe ./cmd/exdevai`（`linux/amd64`、`darwin/arm64` 同理）。CI 在 ubuntu / macos / windows 三端运行 `go vet`、`go test` 与 `exdevai check`（[.github/workflows/ci.yml](.github/workflows/ci.yml)）；开源协议 [MIT](LICENSE)。
+`init` 生成 `exdevai.toml`（未写的键使用内置默认值）、`handoffs/`（工单协议与模板）、`.gitattributes`、`.githooks/`、项目级 Skill 与 `AGENTS.md` / `spec/README.md` 骨架，并在 `.gitignore` 追加 `dev_temp/`；已存在的文件一律跳过，绝不覆盖。老仓库的工作区若有其他未提交改动，提交脚手架时只 `git add` 上面列出的路径。其他平台自行交叉编译：`GOOS=windows GOARCH=amd64 go build -o exdevai.exe ./cmd/exdevai`（`linux/amd64`、`darwin/arm64` 同理）。CI 在 ubuntu / macos / windows 三端运行 `go vet`、`go test` 与 `exdevai check`（[.github/workflows/ci.yml](.github/workflows/ci.yml)）；开源协议 [MIT](LICENSE)。
 
 ## AI 如何自动发现并学会 exdevai（三层，层层兜底）
 
@@ -61,7 +61,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 
 | 命令 | 作用 |
 |---|---|
-| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--all] [--preset go\|rust\|py\|ts\|ts-pkg[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--all` = `--hooks --skill --agents`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts/ts-pkg` 逗号组合（`ts` 面向 Web/WebView 应用，如 `rust,ts`；`ts-pkg` 仅面向 TypeScript npm 包仓并追加 `ts-pkg-verdaccio` 与 `[verify.pack]`；含 `ts`/`ts-pkg` 时追加 `eslint.config.js`） |
+| `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--spec] [--all] [--preset go\|rust\|py\|ts\|ts-pkg[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--spec` 生成 `spec/README.md` 骨架，`--all` = `--hooks --skill --agents --spec`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts/ts-pkg` 逗号组合（`ts` 面向 Web/WebView 应用，如 `rust,ts`；`ts-pkg` 仅面向 TypeScript npm 包仓并追加 `ts-pkg-verdaccio` 与 `[verify.pack]`；含 `ts`/`ts-pkg` 时追加 `eslint.config.js`） |
 | `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单 |
 | `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
@@ -76,9 +76,23 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 在 `exdevai.toml` 的 `[guards]` 写 `rules = [...]` 即启用，接入 `check`（进而接入 `hook pre-commit`）成为第 6 项；不写或 `[]` 时零开销，`check` 保持 5 项。规则只扫描 `git ls-files` 已跟踪的普通文件，只做字面扫描、不做语义分析，默认每条规则最多打印 50 处（传 `exdevai check --all-hits` 打印全部命中）；可选 `rules_exclude = [...]` 用 POSIX glob 排除已跟踪构建产物或历史探针路径（对 `git-lf` 不生效，同步生效于 `hook pre-commit`）；填未知规则名或非法 glob 按严格配置报错（`exit 2`）。
 
 ```toml
+[project]
+conventions = ["ts-pkg", "verdaccio-local"]   # 可选：项目显式声明采纳的规范标签
+
+[agents]
+check_size = true                              # 可选：设为 false 关闭 AGENTS.md 尺寸上限检查
+
 [guards]
-rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]
+rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode", "ts-pkg-verdaccio"]
 # rules_exclude = ["dist/**", "dist-playground/**", "spec/semantics/probes/**"]
+
+# 按单条规则自定义目录作用域或探测地址（可选）
+# [rules.ts-pkg-verdaccio]
+# include = ["packages/**"]
+# exclude = ["packages/*/template/**"]
+#
+# [rules.ts-pkg-verdaccio-probe]
+# url = "http://127.0.0.1:4873"
 ```
 
 | 规则 | 拦截内容 | 排除 / 行内豁免 |
@@ -95,7 +109,11 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode"]
 | `ts-no-nil-compare` | TS/JS 与 `undefined` / `null` 做 `==` / `===` / `!=` / `!==` 比较 | 剔除注释与字符串；`exdevai:allow-ts-no-nil-compare` |
 | `ts-no-undefined-assign` | TS/JS 写 `= undefined` 赋空值（改写 `void 0`；类型 `\| undefined` 不报） | 剔除注释与字符串；`exdevai:allow-ts-no-undefined-assign` |
 | `ts-es-toolkit-import` | TS/JS 从根 `'es-toolkit'` 导入，或经 `es-toolkit/compat` 导入 predicate 已有谓词 | 剔除注释；`exdevai:allow-ts-es-toolkit-import` |
-| `ts-pkg-verdaccio` | **仅 TS npm 包开发（WebView/Web 应用勿启用）**：禁非 private `package.json` 写死 `publishConfig.registry`、禁 `.npmrc` 提交凭据或写死私有/本地源、禁 `package.json`/`pnpm-*.yaml` 提交跨仓 `link:` 本地依赖 | `private: true` 豁免 `publishConfig`；`.npmrc`/`pnpm-*.yaml` 行内 `exdevai:allow-ts-pkg-verdaccio` |
+| `ts-pkg-no-publish-registry` | **TS 包原子规则**：禁非 private `package.json` 写死 `publishConfig.registry` | `private: true` 自动跳过；支持 `[rules.<name>]` |
+| `ts-pkg-no-npmrc-registry` | **TS 包原子规则**：禁仓库 `.npmrc` 提交凭据或写死私有作用域源 / 本地 Verdaccio 地址 | `exdevai:allow-ts-pkg-verdaccio`；支持 `[rules.<name>]` |
+| `ts-pkg-no-link` | **TS 包原子规则**：禁 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 提交跨仓 `link:` | `exdevai:allow-ts-pkg-verdaccio`；支持 `[rules.<name>]` |
+| `ts-pkg-verdaccio` | **TS 包静态全集（WebView/Web 应用勿启用）**：一键等价以上 3 条原子规则 | 同上；支持 `[rules.ts-pkg-verdaccio]` 限定目录 |
+| `ts-pkg-verdaccio-probe` | **按项目自选探测**：实测本地 Verdaccio `/-/ping` 与本机 `~/.npmrc` 路由/认证（默认 `http://127.0.0.1:4873`） | `CI=true` / `GITHUB_ACTIONS=true` 自动跳过；`[rules.ts-pkg-verdaccio-probe]` 可改 `url` |
 
 ## 个人填坑库 knowledgebase
 

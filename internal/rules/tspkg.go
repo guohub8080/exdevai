@@ -2,22 +2,35 @@ package rules
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
-// ts-pkg-verdaccio：TypeScript npm 包本地 Verdaccio 发包规范。
-// 仅用于 TypeScript 包开发仓（--preset ts-pkg）；Web / WebView 应用（--preset ts）不启用本规则。
+// TypeScript npm 包发包规范与本地 Verdaccio 探测规则。
+//
+// 静态原子规则（可按项目逐条自选，也可通过 ts-pkg-verdaccio 一键全选）：
+//   - ts-pkg-no-publish-registry：禁非 private package.json 写死 publishConfig.registry
+//   - ts-pkg-no-npmrc-registry：禁仓库 .npmrc 提交凭据或写死私有/本地源
+//   - ts-pkg-no-link：禁 package.json / pnpm-workspace.yaml / pnpm-lock.yaml 提交跨仓 link:
+// 实时探测规则（按项目自选；CI 环境自动跳过）：
+//   - ts-pkg-verdaccio-probe：探测本地 Verdaccio HTTP /-/ping 与用户级 ~/.npmrc 路由/认证
 
 const tsPkgVerdaccioAllowMarker = "exdevai:allow-ts-pkg-verdaccio"
 
-var (
-	pnpmLinkRe = regexp.MustCompile(`(?:^|[\s:'"])link:(?:\.\.?/|/|~)`)
-)
+const verdaccioProbeTimeout = 1500 * time.Millisecond
+
+var pnpmLinkRe = regexp.MustCompile(`(?:^|[\s:'"])link:(?:\.\.?/|/|~)`)
 
 type tsPkgManifest struct {
 	Private              bool           `json:"private"`
@@ -31,11 +44,34 @@ type tsPkgManifest struct {
 	} `json:"pnpm"`
 }
 
+// checkTSPkgPublishRegistry 实现原子规则 ts-pkg-no-publish-registry。
+func checkTSPkgPublishRegistry(root string, files []string) ([]Finding, error) {
+	return checkTSPkgStatic(root, files, true, false, false)
+}
+
+// checkTSPkgNpmrcRegistry 实现原子规则 ts-pkg-no-npmrc-registry。
+func checkTSPkgNpmrcRegistry(root string, files []string) ([]Finding, error) {
+	return checkTSPkgStatic(root, files, false, true, false)
+}
+
+// checkTSPkgLink 实现原子规则 ts-pkg-no-link。
+func checkTSPkgLink(root string, files []string) ([]Finding, error) {
+	return checkTSPkgStatic(root, files, false, false, true)
+}
+
+// checkTSPkgVerdaccio 实现组合规则 ts-pkg-verdaccio（等价同时执行上述 3 条静态检查）。
 func checkTSPkgVerdaccio(root string, files []string) ([]Finding, error) {
+	return checkTSPkgStatic(root, files, true, true, true)
+}
+
+func checkTSPkgStatic(root string, files []string, checkPublishReg, checkNpmrc, checkLink bool) ([]Finding, error) {
 	var out []Finding
 	for _, rel := range files {
 		base := path.Base(rel)
-		if base != "package.json" && base != ".npmrc" && base != "pnpm-workspace.yaml" && base != "pnpm-lock.yaml" {
+		need := (base == "package.json" && (checkPublishReg || checkLink)) ||
+			(base == ".npmrc" && checkNpmrc) ||
+			((base == "pnpm-workspace.yaml" || base == "pnpm-lock.yaml") && checkLink)
+		if !need {
 			continue
 		}
 		data, ok, err := readTrackedText(filepath.Join(root, filepath.FromSlash(rel)))
@@ -47,7 +83,7 @@ func checkTSPkgVerdaccio(root string, files []string) ([]Finding, error) {
 		}
 		switch base {
 		case "package.json":
-			out = append(out, scanTSPkgJSON(rel, data)...)
+			out = append(out, scanTSPkgJSON(rel, data, checkPublishReg, checkLink)...)
 		case ".npmrc":
 			out = append(out, scanTSPkgNpmrc(rel, data)...)
 		case "pnpm-workspace.yaml", "pnpm-lock.yaml":
@@ -57,7 +93,7 @@ func checkTSPkgVerdaccio(root string, files []string) ([]Finding, error) {
 	return out, nil
 }
 
-func scanTSPkgJSON(rel, data string) []Finding {
+func scanTSPkgJSON(rel, data string, checkPublishReg, checkLink bool) []Finding {
 	var pkg tsPkgManifest
 	if err := json.Unmarshal([]byte(data), &pkg); err != nil {
 		return nil
@@ -65,8 +101,7 @@ func scanTSPkgJSON(rel, data string) []Finding {
 	lines := strings.Split(strings.ReplaceAll(data, "\r\n", "\n"), "\n")
 	var out []Finding
 
-	// 1. 非 private 包禁止在 package.json 写死 publishConfig.registry（会覆盖 pnpm publish --registry）
-	if !pkg.Private && pkg.PublishConfig != nil {
+	if checkPublishReg && !pkg.Private && pkg.PublishConfig != nil {
 		if raw, exists := pkg.PublishConfig["registry"]; exists {
 			if reg, ok := raw.(string); ok && strings.TrimSpace(reg) != "" {
 				line := findJSONLine(lines, `"registry"`, fmt.Sprintf("%q", reg))
@@ -85,7 +120,10 @@ func scanTSPkgJSON(rel, data string) []Finding {
 		}
 	}
 
-	// 2. 禁止在依赖与 overrides 中提交 link: 本地链接
+	if !checkLink {
+		return out
+	}
+
 	sections := []struct {
 		name string
 		deps map[string]any
@@ -259,4 +297,158 @@ func stripYAMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+// ---- ts-pkg-verdaccio-probe ----
+
+func isCIEnv() bool {
+	ci := strings.ToLower(strings.TrimSpace(os.Getenv("CI")))
+	gha := strings.ToLower(strings.TrimSpace(os.Getenv("GITHUB_ACTIONS")))
+	return ci == "true" || ci == "1" || gha == "true"
+}
+
+// checkTSPkgVerdaccioProbe 探测本地 Verdaccio HTTP 服务（/-/ping）与本机 ~/.npmrc 路由/认证。
+// CI 环境下自动跳过并打 [INFO]，不误伤远端构建；未在 exdevai.toml 勾选本项目时完全不运行。
+func checkTSPkgVerdaccioProbe(rc RuleConfig, out io.Writer) ([]Finding, error) {
+	if isCIEnv() {
+		if out != nil {
+			fmt.Fprintln(out, "[INFO] ts-pkg-verdaccio-probe: 检测到 CI 环境，自动跳过本地 Verdaccio 探测")
+		}
+		return nil, nil
+	}
+
+	rawURL := strings.TrimSpace(rc.URL)
+	if rawURL == "" {
+		rawURL = DefaultVerdaccioURL
+	}
+	baseURL := strings.TrimRight(rawURL, "/")
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("非法的 Verdaccio 探测地址 %q", rawURL)
+	}
+
+	var findings []Finding
+
+	// 1. HTTP 健康探测：GET <baseURL>/-/ping
+	pingURL := baseURL + "/-/ping"
+	client := &http.Client{Timeout: verdaccioProbeTimeout}
+	resp, pingErr := client.Get(pingURL)
+	if pingErr != nil {
+		findings = append(findings, Finding{
+			File: "verdaccio",
+			Message: fmt.Sprintf(
+				"本地 Verdaccio 未响应（%s: %v）；请启动本地 Verdaccio，若本项目不需要探测请从 guards.rules 移除 ts-pkg-verdaccio-probe",
+				pingURL, pingErr,
+			),
+		})
+	} else {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			findings = append(findings, Finding{
+				File: "verdaccio",
+				Message: fmt.Sprintf(
+					"本地 Verdaccio 探测返回异常状态码 %d（%s）",
+					resp.StatusCode, pingURL,
+				),
+			})
+		}
+	}
+
+	// 2. 检查本机 ~/.npmrc 是否已配置该 Verdaccio 源路由与认证令牌
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil || strings.TrimSpace(home) == "" {
+		findings = append(findings, Finding{
+			File:    "~/.npmrc",
+			Message: "无法解析用户主目录以校验 ~/.npmrc",
+		})
+		return findings, nil
+	}
+	npmrcPath := filepath.Join(home, ".npmrc")
+	rawNpmrc, readErr := os.ReadFile(npmrcPath)
+	switch {
+	case errors.Is(readErr, fs.ErrNotExist):
+		findings = append(findings, Finding{
+			File:    "~/.npmrc",
+			Message: fmt.Sprintf("缺少本机 ~/.npmrc；请配置指向 %s 的作用域 registry 与 _authToken", baseURL),
+		})
+		return findings, nil
+	case readErr != nil:
+		return nil, fmt.Errorf("读取 %s: %w", npmrcPath, readErr)
+	}
+
+	hasRoute, hasAuth := inspectUserNpmrc(string(rawNpmrc), verdaccioHostAliases(parsed.Host))
+	if !hasRoute {
+		findings = append(findings, Finding{
+			File: "~/.npmrc",
+			Message: fmt.Sprintf(
+				"本机 ~/.npmrc 未找到指向 %s 的 registry 配置（例如 @scope:registry=%s/）",
+				baseURL, baseURL,
+			),
+		})
+	}
+	if !hasAuth {
+		findings = append(findings, Finding{
+			File: "~/.npmrc",
+			Message: fmt.Sprintf(
+				"本机 ~/.npmrc 未找到指向 %s 的认证配置（例如 //%s/:_authToken=<token>）",
+				baseURL, parsed.Host,
+			),
+		})
+	}
+
+	if len(findings) == 0 && out != nil {
+		fmt.Fprintf(out, "[INFO] ts-pkg-verdaccio-probe: 本地 Verdaccio 在线（%s），~/.npmrc 路由与认证已就绪\n", baseURL)
+	}
+	return findings, nil
+}
+
+// verdaccioHostAliases 把 localhost:<port> 与 127.0.0.1:<port> 视为等价本地别名。
+func verdaccioHostAliases(host string) []string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	aliases := []string{h}
+	switch {
+	case strings.HasPrefix(h, "127.0.0.1:"):
+		aliases = append(aliases, "localhost:"+strings.TrimPrefix(h, "127.0.0.1:"))
+	case strings.HasPrefix(h, "localhost:"):
+		aliases = append(aliases, "127.0.0.1:"+strings.TrimPrefix(h, "localhost:"))
+	case h == "127.0.0.1":
+		aliases = append(aliases, "localhost")
+	case h == "localhost":
+		aliases = append(aliases, "127.0.0.1")
+	}
+	return aliases
+}
+
+func containsAnyHost(s string, hosts []string) bool {
+	lower := strings.ToLower(s)
+	for _, h := range hosts {
+		if strings.Contains(lower, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func inspectUserNpmrc(data string, hosts []string) (hasRoute, hasAuth bool) {
+	for _, raw := range strings.Split(strings.ReplaceAll(data, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		k := strings.TrimSpace(key)
+		v := strings.TrimSpace(val)
+		kl := strings.ToLower(k)
+		if (kl == "registry" || strings.HasSuffix(kl, ":registry")) && containsAnyHost(v, hosts) {
+			hasRoute = true
+		}
+		if isNpmrcAuthKey(kl) && strings.TrimSpace(v) != "" && (containsAnyHost(k, hosts) || kl == "_authtoken" || kl == "_auth") {
+			hasAuth = true
+		}
+	}
+	return hasRoute, hasAuth
 }

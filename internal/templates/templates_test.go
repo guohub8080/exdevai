@@ -331,6 +331,62 @@ func TestInitAgents(t *testing.T) {
 	}
 }
 
+// 内置 spec/README.md 骨架：不超过 30 行、LF 行尾，明确 spec/ 与 AGENTS.md、docs/、handoffs/ 的边界。
+func TestSpecREADMETemplate(t *testing.T) {
+	data := SpecREADME()
+	text := string(data)
+	n := bytes.Count(data, []byte("\n"))
+	if n == 0 || n > 30 || n != len(strings.Split(strings.TrimSuffix(text, "\n"), "\n")) {
+		t.Errorf("spec/README.md 骨架行数超限（≤ 30）或末尾缺少换行: %d 行\n%s", n, text)
+	}
+	if bytes.Contains(data, []byte("\r")) {
+		t.Error("spec/README.md 骨架应统一 LF 行尾")
+	}
+	for _, want := range []string{"AGENTS.md", "spec/", "docs/", "handoffs/", "只读", "RECEIPT"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("spec/README.md 骨架应包含 %q:\n%s", want, text)
+		}
+	}
+}
+
+// --spec：生成极简 spec/README.md 骨架；已有文档绝不覆盖，--force 才覆盖。
+func TestInitSpec(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, filepath.FromSlash(SpecRel))
+	runInit(t, root, InitOptions{})
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("未传 --spec 不应生成 spec/README.md: %v", err)
+	}
+
+	got := runInit(t, root, InitOptions{Spec: true})
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, SpecREADME()) {
+		t.Fatalf("--spec 应生成内置骨架: %v", err)
+	}
+	if !strings.Contains(got, "[OK] 已创建: "+SpecRel+"\n") {
+		t.Errorf("输出不符:\n%s", got)
+	}
+
+	const existing = "# 已有规格\n\n不可被覆盖。\n"
+	if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = runInit(t, root, InitOptions{Spec: true})
+	if !strings.Contains(got, "[INFO] 已存在，跳过: "+SpecRel+"\n") || strings.Contains(got, "已覆盖") {
+		t.Errorf("已有的 spec/README.md 必须跳过而不是覆盖:\n%s", got)
+	}
+	if data, _ := os.ReadFile(path); string(data) != existing {
+		t.Error("未传 --force 时已有的 spec/README.md 被改写了")
+	}
+	got = runInit(t, root, InitOptions{Spec: true, Force: true})
+	if !strings.Contains(got, "[OK] 已覆盖: "+SpecRel+"\n") {
+		t.Errorf("--force 应覆盖 spec/README.md:\n%s", got)
+	}
+	if data, _ := os.ReadFile(path); !bytes.Equal(data, SpecREADME()) {
+		t.Error("--force 后应与内置骨架一致")
+	}
+}
+
 // --skill / --agents 只落文件：不生成钩子，也不改动 git config（激活钩子必须显式 --activate-hooks）。
 func TestInitSkillAgentsDoNotTouchGitConfig(t *testing.T) {
 	repo := gitutiltest.NewRepo(t)
@@ -341,9 +397,9 @@ func TestInitSkillAgentsDoNotTouchGitConfig(t *testing.T) {
 	if out, code := repo.Run(t, "config", "--get", "core.hooksPath"); code == 0 {
 		t.Errorf("--skill/--agents 不应改动 git config，core.hooksPath = %q", out)
 	}
-	// 与 --all 等价的集合同时开启：钩子、项目级 Skill、AGENTS.md 骨架齐备，git config 仍不动
-	runInit(t, repo.Root, InitOptions{Hooks: true, Skill: true, Agents: true})
-	for _, rel := range []string{".githooks/pre-commit", ".githooks/pre-push", SkillRel, AgentsFile} {
+	// 与 --all 等价的集合同时开启：钩子、项目级 Skill、AGENTS.md 与 spec/README.md 骨架齐备，git config 仍不动
+	runInit(t, repo.Root, InitOptions{Hooks: true, Skill: true, Agents: true, Spec: true})
+	for _, rel := range []string{".githooks/pre-commit", ".githooks/pre-push", SkillRel, AgentsFile, SpecRel} {
 		if _, err := os.Stat(filepath.Join(repo.Root, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("应生成 %s: %v", rel, err)
 		}
@@ -436,6 +492,9 @@ func TestInitPresetTSPkg(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg.Guards.Rules, wantRules) {
 		t.Errorf("ts-pkg Guards.Rules = %v, 期望 %v", cfg.Guards.Rules, wantRules)
+	}
+	if wantConv := []string{"ts-pkg", "verdaccio-local"}; !reflect.DeepEqual(cfg.Project.Conventions, wantConv) {
+		t.Errorf("ts-pkg Project.Conventions = %v, 期望 %v", cfg.Project.Conventions, wantConv)
 	}
 	if got := strings.Join(cfg.TargetNames(), ","); got != "docs,ts,pack" {
 		t.Errorf("ts-pkg targets = %q, 期望 docs,ts,pack", got)

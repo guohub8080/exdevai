@@ -461,3 +461,45 @@ func TestAgentsFilesSymlinkAndRootOnly(t *testing.T) {
 		t.Errorf("agentsFiles = %q（不跟随符号链接、根优先）", got)
 	}
 }
+
+func TestCheckProjectConventionsCheckSizeOffAndRuleScope(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	// 写一份故意超过 180 行的 AGENTS.md
+	repo.Write(t, "AGENTS.md", strings.Repeat("line\n", 220))
+	repo.Write(t, ".gitignore", "dev_temp/\n")
+	repo.Write(t, "packages/a/package.json", "{\"name\":\"@g/a\",\"version\":\"0.1.0\"}\n")
+	repo.Write(t, "webview/package.json", "{\"name\":\"web\",\"private\":true,\"dependencies\":{\"@g/a\":\"link:../packages/a\"}}\n")
+	repo.Git(t, "add", "--", ".")
+	repo.Git(t, "commit", "-q", "-m", "seed")
+
+	cfg, err := config.Parse([]byte(`
+[project]
+conventions = ["ts-pkg", "verdaccio-local"]
+
+[agents]
+check_size = false
+
+[guards]
+rules = ["ts-pkg-verdaccio"]
+
+[rules.ts-pkg-verdaccio]
+include = ["packages/**"]
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	var out bytes.Buffer
+	ok, err := Check(Options{Root: repo.Root, Cfg: cfg, Out: &out, ErrW: &out})
+	if err != nil || !ok {
+		t.Fatalf("Check = (%v, %v)\n%s", ok, err, out.String())
+	}
+	for _, want := range []string{
+		"[INFO] 项目自选规范: ts-pkg, verdaccio-local",
+		"[INFO] AGENTS.md 尺寸检查已关闭（agents.check_size = false）",
+		"[OK] exdevai check 通过 (6/6)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("输出应包含 %q:\n%s", want, out.String())
+		}
+	}
+}

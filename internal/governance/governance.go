@@ -237,6 +237,9 @@ func Check(o Options) (bool, error) {
 			passed++
 		}
 	}
+	if len(o.Cfg.Project.Conventions) > 0 {
+		fmt.Fprintf(o.Out, "[INFO] 项目自选规范: %s\n", strings.Join(o.Cfg.Project.Conventions, ", "))
+	}
 	report(step{1, "工单格式与状态"}, checkTickets(o, docs, parseFails))
 	report(step{2, "跨平台验收矩阵一致性"}, checkMatrix(o, docs))
 	report(step{3, "活跃工单写锁不相交"}, checkLocks(o, docs))
@@ -253,10 +256,11 @@ func Check(o Options) (bool, error) {
 
 	if total == 6 {
 		ok, err := rules.Run(rules.Options{
-			Root:    o.Root,
-			Out:     o.Out,
-			Exclude: o.Cfg.Guards.RulesExclude,
-			AllHits: o.AllHits,
+			Root:        o.Root,
+			Out:         o.Out,
+			Exclude:     o.Cfg.Guards.RulesExclude,
+			RuleConfigs: o.Cfg.Guards.RuleConfigs,
+			AllHits:     o.AllHits,
 		}, o.Cfg.Guards.Rules)
 		if err != nil {
 			return false, err
@@ -417,6 +421,10 @@ func agentsFiles(root string, cfg *config.Config) ([]string, error) {
 
 // checkSizes 执行 AGENTS.md 行数与 LF 字节上限检查。
 func checkSizes(o Options) (bool, error) {
+	if !o.Cfg.Agents.CheckSize {
+		fmt.Fprintln(o.Out, "[INFO] AGENTS.md 尺寸检查已关闭（agents.check_size = false）")
+		return true, nil
+	}
 	files, err := agentsFiles(o.Root, o.Cfg)
 	if err != nil {
 		return false, err

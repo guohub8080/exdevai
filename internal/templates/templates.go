@@ -25,6 +25,7 @@ type InitOptions struct {
 	ActivateHooks bool   // 同时写入 git config core.hooksPath .githooks（隐含 Hooks）
 	Skill         bool   // 把内置 SKILL.md 随仓写入 .agents/skills/exdevai/SKILL.md
 	Agents        bool   // 在仓库根生成极简 AGENTS.md 骨架
+	Spec          bool   // 在仓库生成极简 spec/README.md 技术规格大纲骨架
 	Force         bool   // 覆盖已存在的脚手架文件
 	Preset        string // 语言预设，支持逗号组合（go / rust / py / ts / ts-pkg，如 "rust,ts"）
 }
@@ -34,6 +35,8 @@ const (
 	SkillRel = ".agents/skills/exdevai/" + SkillFileName
 	// AgentsFile 是 AGENTS.md 骨架在目标仓库根的文件名。
 	AgentsFile = "AGENTS.md"
+	// SpecRel 是技术规格大纲骨架在目标仓库内的相对路径。
+	SpecRel = "spec/README.md"
 )
 
 // TOML 返回内置的 exdevai.toml 模板。
@@ -51,6 +54,10 @@ func HandoffTemplate() []byte { return asset("handoffs/TEMPLATE.md") }
 // AgentsMD 返回内置的极简通用 AGENTS.md 骨架（assets/AGENTS.md，≤ 45 行），
 // 供新项目冷启动；已有的项目宪法不会被它覆盖。
 func AgentsMD() []byte { return asset("AGENTS.md") }
+
+// SpecREADME 返回内置的极简技术规格大纲骨架（assets/spec/README.md，≤ 30 行），
+// 供新项目初始化 spec/ 权威规格源；已有的 spec/README.md 不会被它覆盖。
+func SpecREADME() []byte { return asset("spec/README.md") }
 
 // ESLintConfigTS 返回 ts 预设的 eslint.config.js。
 func ESLintConfigTS() []byte { return asset("ts/eslint.config.js") }
@@ -104,6 +111,9 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 	}
 	if opt.Agents {
 		files = append(files, scaffold{AgentsFile, AgentsMD(), 0o644})
+	}
+	if opt.Spec {
+		files = append(files, scaffold{SpecRel, SpecREADME(), 0o644})
 	}
 	if opt.Hooks {
 		files = append(files,

@@ -38,6 +38,9 @@ func (c *cli) cmdRules(args []string) int {
 	default:
 		fmt.Fprintf(c.stdout, "[INFO] 当前仓库已勾选 %d 条: %s\n", len(cfg.Guards.Rules), strings.Join(cfg.Guards.Rules, ", "))
 	}
+	if err == nil && len(cfg.Project.Conventions) > 0 {
+		fmt.Fprintf(c.stdout, "[INFO] 当前仓库自选规范: %s\n", strings.Join(cfg.Project.Conventions, ", "))
+	}
 	return 0
 }
 

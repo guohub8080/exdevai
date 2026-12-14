@@ -33,5 +33,5 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 - 只改工单 `writable_paths` 内的文件；`AGENTS.md`、`spec/` 只读。
 - 重型编译 / 单测调试优先走 `exdevai verify <target>`（临时单条命令用 `exdevai verify <target> -- <cmd...>` 复用资源保护），按需在 `exdevai.toml` 配置 `lock`、`lock_timeout`、`low_priority = true`、`timeout`（超时强杀退出码 124）与 `env`（限并发线程）。
 - 资源边界：`exdevai` 无法硬切驱动层 GPU 算力、控制内存 OOM，也管不到绕过 `verify` 的裸 `cargo` 与 IDE 后台 `rust-analyzer`；遇编译卡死、OOM 或多 worktree 冷编译慢时，先 `exdevai knowledgebase search rust` 再提示用户在 `~/.cargo/config.toml` 限制 `[build] jobs`、配 `sccache`、隔离 `rust-analyzer` 的 `target-dir`，并用 `lock = "gpu"` + `RUST_TEST_THREADS = "1"` 串行化 GPU 测试。
-- TypeScript npm 包开发（仅独立发布的 TS 包，WebView / Web 应用项目不适用）：用 `exdevai init --preset ts-pkg` 启用 `ts-pkg-verdaccio`；本地多仓发包走本地 Verdaccio（`http://localhost:4873`，路由与凭据仅写 `~/.npmrc`），禁止提交 `pnpm link` / `link:` 依赖，禁止在 `package.json` 写死 `publishConfig.registry` 或在仓库 `.npmrc` 写死私有源与 token。
+- 约束按项目自选：每个仓库在 `exdevai.toml` 显式勾选自身要受的规则（`[project].conventions`、`[guards].rules`、`[rules.<name>]` 目录范围、`[agents].check_size`），未勾选的不强加；TS npm 包用 `--preset ts-pkg`（含 `ts-pkg-verdaccio` 与三条原子规则，按需勾选 `ts-pkg-verdaccio-probe` 探测本地 Verdaccio），WebView / Web 应用用 `--preset ts`。
 - 子命令用法见 `exdevai --help`，内置规则见 `exdevai rules list`。

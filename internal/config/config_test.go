@@ -480,3 +480,61 @@ rules_exclude = [
 		t.Errorf("非法 glob 应报精确行号与原因，实际: %v", err)
 	}
 }
+
+func TestParseProjectAgentsCheckSizeAndRuleConfigs(t *testing.T) {
+	cfg, err := Parse([]byte(`
+[project]
+conventions = ["ts-pkg", "verdaccio-local"]
+
+[agents]
+check_size = false
+
+[guards]
+rules = ["ts-no-nullish", "ts-pkg-verdaccio", "ts-pkg-verdaccio-probe"]
+
+[rules.ts-pkg-verdaccio]
+include = ["packages/**"]
+exclude = ["packages/*/template/**"]
+
+[rules.ts-pkg-verdaccio-probe]
+url = "http://127.0.0.1:4873"
+`))
+	if err != nil {
+		t.Fatalf("Parse 报错: %v", err)
+	}
+	if want := []string{"ts-pkg", "verdaccio-local"}; !reflect.DeepEqual(cfg.Project.Conventions, want) {
+		t.Errorf("Project.Conventions = %v, 期望 %v", cfg.Project.Conventions, want)
+	}
+	if cfg.Agents.CheckSize {
+		t.Error("agents.check_size 应解析为 false")
+	}
+	rc := cfg.Guards.RuleConfigs["ts-pkg-verdaccio"]
+	if !reflect.DeepEqual(rc.Include, []string{"packages/**"}) || !reflect.DeepEqual(rc.Exclude, []string{"packages/*/template/**"}) {
+		t.Errorf("ts-pkg-verdaccio RuleConfig = %+v", rc)
+	}
+	probeRC := cfg.Guards.RuleConfigs["ts-pkg-verdaccio-probe"]
+	if probeRC.URL != "http://127.0.0.1:4873" {
+		t.Errorf("ts-pkg-verdaccio-probe URL = %q", probeRC.URL)
+	}
+
+	// 各类非法配置均报错
+	badCases := map[string]struct {
+		src  string
+		want string
+	}{
+		"重复规范标签":       {"[project]\nconventions = [\"a\", \"a\"]\n", "重复声明规范"},
+		"未知project键":   {"[project]\nfoo = \"bar\"\n", "未知配置键 project.foo"},
+		"rules缺子节":     {"[rules]\ninclude = [\"a\"]\n", "需要两段节头"},
+		"rules未知规则名":   {"[rules.no-such]\ninclude = [\"a\"]\n", "未知规则名"},
+		"git-lf不支持配置":  {"[rules.git-lf]\nexclude = [\"a\"]\n", "不支持"},
+		"probe不支持include": {"[rules.ts-pkg-verdaccio-probe]\ninclude = [\"packages/**\"]\n", "不支持 include"},
+		"普通规则不支持url":   {"[rules.ts-no-nullish]\nurl = \"http://127.0.0.1:4873\"\n", "不支持 url"},
+		"probe非法url协议": {"[rules.ts-pkg-verdaccio-probe]\nurl = \"ftp://127.0.0.1:4873\"\n", "http:// 或 https://"},
+		"rule非法glob":   {"[rules.ts-no-nullish]\ninclude = [\"a/**b\"]\n", "非法 glob"},
+	}
+	for name, tc := range badCases {
+		if _, err := Parse([]byte(tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: 期望含 %q，实际 %v", name, tc.want, err)
+		}
+	}
+}

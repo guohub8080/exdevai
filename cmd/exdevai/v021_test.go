@@ -60,6 +60,7 @@ func TestInitSkillAgentsAllCLI(t *testing.T) {
 	}
 	skillPath := filepath.Join(repo.Root, filepath.FromSlash(templates.SkillRel))
 	agentsPath := filepath.Join(repo.Root, templates.AgentsFile)
+	specPath := filepath.Join(repo.Root, filepath.FromSlash(templates.SpecRel))
 	hooksDir := filepath.Join(repo.Root, ".githooks")
 
 	// --skill：只多出项目级 Skill，内容与内置 SKILL.md 逐字节一致
@@ -70,13 +71,13 @@ func TestInitSkillAgentsAllCLI(t *testing.T) {
 	if data := readFile(t, skillPath); !bytes.Equal(data, templates.SkillMD()) {
 		t.Error("项目级 Skill 应与内置 SKILL.md 逐字节一致")
 	}
-	for _, path := range []string{agentsPath, hooksDir} {
+	for _, path := range []string{agentsPath, specPath, hooksDir} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("--skill 不应生成 %s: %v", path, err)
 		}
 	}
 
-	// --agents：生成 AGENTS.md 骨架，不生成 Git Hooks
+	// --agents：生成 AGENTS.md 骨架，不生成 spec/ 与 Git Hooks
 	code, out, errOut = run("init", "--agents")
 	if code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: "+templates.AgentsFile+"\n") {
 		t.Fatalf("init --agents = (%d, %q, %q)", code, out, errOut)
@@ -84,18 +85,37 @@ func TestInitSkillAgentsAllCLI(t *testing.T) {
 	if data := readFile(t, agentsPath); !bytes.Equal(data, templates.AgentsMD()) {
 		t.Error("AGENTS.md 骨架应与内置模板逐字节一致")
 	}
+	for _, path := range []string{specPath, hooksDir} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("--agents 不应生成 %s: %v", path, err)
+		}
+	}
+
+	// --spec：生成 spec/README.md 骨架，不生成 Git Hooks
+	code, out, errOut = run("init", "--spec")
+	if code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: "+templates.SpecRel+"\n") {
+		t.Fatalf("init --spec = (%d, %q, %q)", code, out, errOut)
+	}
+	if data := readFile(t, specPath); !bytes.Equal(data, templates.SpecREADME()) {
+		t.Error("spec/README.md 骨架应与内置模板逐字节一致")
+	}
 	if _, err := os.Stat(hooksDir); !os.IsNotExist(err) {
-		t.Errorf("--agents 不应生成 Git Hooks: %v", err)
+		t.Errorf("--spec 不应生成 Git Hooks: %v", err)
 	}
 
 	// --all：在已初始化的仓库上重跑，已有文件一律跳过且一字不改，只补齐缺失的钩子
 	const constitution = "# 老项目的宪法\n"
+	const existingSpec = "# 老项目的技术规格\n"
 	if err := os.WriteFile(agentsPath, []byte(constitution), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, []byte(existingSpec), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	code, out, errOut = run("init", "--all")
 	for _, want := range []string{
 		"[INFO] 已存在，跳过: " + templates.AgentsFile + "\n",
+		"[INFO] 已存在，跳过: " + templates.SpecRel + "\n",
 		"[INFO] 已存在，跳过: " + templates.SkillRel + "\n",
 		"[OK] 已创建: .githooks/pre-commit\n", "[OK] 已创建: .githooks/pre-push\n",
 	} {
@@ -106,6 +126,9 @@ func TestInitSkillAgentsAllCLI(t *testing.T) {
 	if data := readFile(t, agentsPath); string(data) != constitution {
 		t.Errorf("--all 不得覆盖已有的 AGENTS.md: %q", data)
 	}
+	if data := readFile(t, specPath); string(data) != existingSpec {
+		t.Errorf("--all 不得覆盖已有的 spec/README.md: %q", data)
+	}
 	if hooksPath, rc := repo.Run(t, "config", "--get", "core.hooksPath"); rc == 0 {
 		t.Errorf("--all 不应改动 git config，core.hooksPath = %q", hooksPath)
 	}
@@ -114,11 +137,15 @@ func TestInitSkillAgentsAllCLI(t *testing.T) {
 	code, out, errOut = run("init", "--all", "--force")
 	if code != 0 || errOut != "" ||
 		!strings.Contains(out, "[OK] 已覆盖: "+templates.AgentsFile+"\n") ||
+		!strings.Contains(out, "[OK] 已覆盖: "+templates.SpecRel+"\n") ||
 		!strings.Contains(out, "[OK] 已覆盖: "+templates.SkillRel+"\n") {
 		t.Errorf("init --all --force = (%d, %q, %q)", code, out, errOut)
 	}
 	if data := readFile(t, agentsPath); !bytes.Equal(data, templates.AgentsMD()) {
 		t.Error("--force 后 AGENTS.md 应为内置骨架")
+	}
+	if data := readFile(t, specPath); !bytes.Equal(data, templates.SpecREADME()) {
+		t.Error("--force 后 spec/README.md 应为内置骨架")
 	}
 
 	// 用法错误一律 exit 2
@@ -132,7 +159,7 @@ func TestInitSkillAgentsAllCLI(t *testing.T) {
 	}
 }
 
-// --all 与 --hooks --skill --agents 生成的文件集合完全一致；--all 本身不激活钩子，
+// --all 与 --hooks --skill --agents --spec 生成的文件集合完全一致；--all 本身不激活钩子，
 // 叠加 --activate-hooks 才写入 git config。
 func TestInitAllEquivalentToHooksSkillAgentsCLI(t *testing.T) {
 	all := gitutiltest.NewRepo(t)
@@ -140,16 +167,16 @@ func TestInitAllEquivalentToHooksSkillAgentsCLI(t *testing.T) {
 	if code, _, errOut := execCLI("", "--root", all.Root, "init", "--all"); code != 0 {
 		t.Fatalf("init --all = (%d, %q)", code, errOut)
 	}
-	if code, _, errOut := execCLI("", "--root", explicit.Root, "init", "--hooks", "--skill", "--agents"); code != 0 {
-		t.Fatalf("init --hooks --skill --agents = (%d, %q)", code, errOut)
+	if code, _, errOut := execCLI("", "--root", explicit.Root, "init", "--hooks", "--skill", "--agents", "--spec"); code != 0 {
+		t.Fatalf("init --hooks --skill --agents --spec = (%d, %q)", code, errOut)
 	}
 	want := []string{
 		".gitattributes", ".gitignore", "exdevai.toml",
 		"handoffs/README.md", "handoffs/TEMPLATE.md", "handoffs/active/.gitkeep", "handoffs/archive/.gitkeep",
-		".githooks/pre-commit", ".githooks/pre-push", templates.SkillRel, templates.AgentsFile,
+		".githooks/pre-commit", ".githooks/pre-push", templates.SkillRel, templates.AgentsFile, templates.SpecRel,
 	}
 	sort.Strings(want)
-	for name, repo := range map[string]*gitutiltest.Repo{"--all": all, "--hooks --skill --agents": explicit} {
+	for name, repo := range map[string]*gitutiltest.Repo{"--all": all, "--hooks --skill --agents --spec": explicit} {
 		if got := treeFiles(t, repo.Root); !reflect.DeepEqual(got, want) {
 			t.Errorf("init %s 生成的文件集合不符:\n实际: %v\n期望: %v", name, got, want)
 		}
@@ -200,22 +227,22 @@ func TestInitAllThenCheckPassesCLI(t *testing.T) {
 	}
 }
 
-// 帮助文本同步 init 的新选项，版本号为 0.3.1。
+// 帮助文本同步 init 的新选项，版本号为 0.4.0。
 func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
-	if Version != "0.3.1" {
-		t.Errorf("Version = %q, 期望 0.3.1", Version)
+	if Version != "0.4.0" {
+		t.Errorf("Version = %q, 期望 0.4.0", Version)
 	}
 	code, out, errOut := execCLI("", "init", "-h")
 	if code != 0 || errOut != "" {
 		t.Fatalf("init -h = (%d, %q, %q)", code, out, errOut)
 	}
-	for _, want := range []string{"--hooks", "--activate-hooks", "--skill", "--agents", "--all", "--force"} {
+	for _, want := range []string{"--hooks", "--activate-hooks", "--skill", "--agents", "--spec", "--all", "--force"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("init 用法应包含 %q: %q", want, out)
 		}
 	}
 	_, out, _ = execCLI("", "--help")
-	for _, want := range []string{"--all 等价于 --hooks --skill --agents", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架"} {
+	for _, want := range []string{"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("总帮助应说明 %q:\n%s", want, out)
 		}

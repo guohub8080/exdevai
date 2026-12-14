@@ -26,8 +26,14 @@ import (
 // FileName 是配置文件在仓库根下的固定文件名。
 const FileName = "exdevai.toml"
 
+// Project 声明本项目的自选规范标签（软约束显式声明，便于跨仓 AI 与人一眼识别）。
+type Project struct {
+	Conventions []string // 本项目显式采纳的规范标签（如 ["ts-pkg", "verdaccio-local"]）；缺省为空
+}
+
 // Agents 收敛 AGENTS.md 尺寸上限与遍历时跳过的目录名。
 type Agents struct {
+	CheckSize    bool     // 是否启用 AGENTS.md 尺寸上限检查（默认 true；false 关闭）
 	RootMaxLines int      // 根 AGENTS.md 行数上限
 	RootMaxBytes int      // 根 AGENTS.md LF 规范化字节上限
 	SubMaxLines  int      // 子目录 AGENTS.md 行数上限
@@ -47,11 +53,12 @@ func (a Agents) Skip(name string) bool {
 
 // Guards 是硬拦截开关。
 type Guards struct {
-	RequireDevTempIgnore bool     // 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
-	BlockAIPush          bool     // hook pre-push / agent-guard 拦截 git push
-	BlockTmpPaths        bool     // hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入 exdevai:allow-tmp
-	Rules                []string // 已启用的内置局部硬约束（check 的第 6 项）；缺省为空 = 不启用、零开销
-	RulesExclude         []string // 可选 POSIX glob 数组：文件扫描类内置规则跳过匹配路径（git-lf 不受影响）
+	RequireDevTempIgnore bool                        // 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
+	BlockAIPush          bool                        // hook pre-push / agent-guard 拦截 git push
+	BlockTmpPaths        bool                        // hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入 exdevai:allow-tmp
+	Rules                []string                    // 已启用的内置局部硬约束（check 的第 6 项）；缺省为空 = 不启用、零开销
+	RulesExclude         []string                    // 可选 POSIX glob 数组：文件扫描类内置规则跳过匹配路径（git-lf 不受影响）
+	RuleConfigs          map[string]rules.RuleConfig // 可选单条规则自选范围与参数（[rules.<name>]）
 }
 
 // Step 是一条门禁命令。
@@ -105,6 +112,7 @@ type VerifyTarget struct {
 
 // Config 是 exdevai.toml 的完整模型。
 type Config struct {
+	Project Project
 	Agents  Agents
 	Guards  Guards
 	Targets []VerifyTarget // 保持文件中的定义顺序
@@ -114,6 +122,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Agents: Agents{
+			CheckSize:    true,
 			RootMaxLines: 180,
 			RootMaxBytes: 16384,
 			SubMaxLines:  100,
@@ -656,10 +665,37 @@ func (t *table) boolField(key string) (bool, error) {
 	return v.b, nil
 }
 
+func (c *Config) mapProject(t *table) error {
+	for _, k := range t.keys {
+		switch k {
+		case "conventions":
+			items, err := stringArray(t, k, "project.conventions")
+			if err != nil {
+				return err
+			}
+			seen := map[string]bool{}
+			for _, item := range items {
+				if seen[item] {
+					return t.errf(k, "project.conventions 重复声明规范 %q", item)
+				}
+				seen[item] = true
+			}
+			if len(items) > 0 {
+				c.Project.Conventions = items
+			}
+		default:
+			return t.errf(k, "未知配置键 project.%s（支持 conventions）", k)
+		}
+	}
+	return nil
+}
+
 func (c *Config) mapAgents(t *table) error {
 	for _, k := range t.keys {
 		var err error
 		switch k {
+		case "check_size":
+			c.Agents.CheckSize, err = t.boolField(k)
 		case "root_max_lines":
 			c.Agents.RootMaxLines, err = t.nonNegInt(k)
 		case "root_max_bytes":
@@ -742,9 +778,12 @@ func (t *table) ruleNames(key string) ([]string, error) {
 	return names, nil
 }
 
-// excludeGlobs 解析 guards.rules_exclude：必须是由合法 POSIX glob 组成的字符串数组（空数组等价于省略）。
+// excludeGlobs 解析 glob 字符串数组（空数组等价于省略）。
 func (t *table) excludeGlobs(key string) ([]string, error) {
-	const full = "guards.rules_exclude"
+	return t.globArray(key, "guards.rules_exclude")
+}
+
+func (t *table) globArray(key, full string) ([]string, error) {
 	pats, err := stringArray(t, key, full)
 	if err != nil {
 		return nil, err
@@ -759,6 +798,55 @@ func (t *table) excludeGlobs(key string) ([]string, error) {
 		}
 	}
 	return pats, nil
+}
+
+func (c *Config) mapRuleConfig(name string, t *table) error {
+	if !rules.Valid(name) {
+		return fmt.Errorf("第 %d 行: [rules.%s] 含未知规则名 %q（合法规则名: %s；详见 exdevai rules list）",
+			t.line, name, name, strings.Join(rules.Names(), ", "))
+	}
+	if !rules.SupportsPathScope(name) && !rules.SupportsProbeURL(name) {
+		return fmt.Errorf("第 %d 行: 规则 %q 不支持 [rules.%s] 自定义配置", t.line, name, name)
+	}
+	var rc rules.RuleConfig
+	for _, k := range t.keys {
+		var err error
+		switch k {
+		case "include":
+			if !rules.SupportsPathScope(name) {
+				return t.errf(k, "[rules.%s] 不支持 include（非文件扫描类规则）", name)
+			}
+			rc.Include, err = t.globArray(k, fmt.Sprintf("[rules.%s].include", name))
+		case "exclude":
+			if !rules.SupportsPathScope(name) {
+				return t.errf(k, "[rules.%s] 不支持 exclude（非文件扫描类规则）", name)
+			}
+			rc.Exclude, err = t.globArray(k, fmt.Sprintf("[rules.%s].exclude", name))
+		case "url":
+			if !rules.SupportsProbeURL(name) {
+				return t.errf(k, "[rules.%s] 不支持 url（仅 ts-pkg-verdaccio-probe 支持）", name)
+			}
+			v := t.vals[k]
+			if !v.is("string") {
+				return t.errf(k, "[rules.%s].url 期望字符串，实际为 %s", name, v.describe())
+			}
+			u := strings.TrimSpace(v.str)
+			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				return t.errf(k, "[rules.%s].url 必须以 http:// 或 https:// 开头，实际为 %q", name, v.str)
+			}
+			rc.URL = u
+		default:
+			return t.errf(k, "未知配置键 [rules.%s].%s（支持 include、exclude、url）", name, k)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if c.Guards.RuleConfigs == nil {
+		c.Guards.RuleConfigs = map[string]rules.RuleConfig{}
+	}
+	c.Guards.RuleConfigs[name] = rc
+	return nil
 }
 
 func (c *Config) mapTarget(name string, t *table) error {
@@ -924,7 +1012,7 @@ func parseStepOS(target string, idx int, t *table, key string) ([]string, error)
 
 func (d *document) build() (*Config, error) {
 	if k := d.root.keys; len(k) > 0 {
-		return nil, fmt.Errorf("第 %d 行: 顶层键 %q 不受支持（请放入 [agents]、[guards] 或 [verify.<target>] 节）", d.root.vals[k[0]].line, k[0])
+		return nil, fmt.Errorf("第 %d 行: 顶层键 %q 不受支持（请放入 [project]、[agents]、[guards]、[rules.<name>] 或 [verify.<target>] 节）", d.root.vals[k[0]].line, k[0])
 	}
 	cfg := Default()
 	for _, name := range d.order {
@@ -932,6 +1020,11 @@ func (d *document) build() (*Config, error) {
 		tbl := d.sections[name]
 		var err error
 		switch head {
+		case "project":
+			if sub != "" {
+				return nil, fmt.Errorf("第 %d 行: 不支持的节头 [%s]（[project] 不含子节）", tbl.line, name)
+			}
+			err = cfg.mapProject(tbl)
 		case "agents":
 			if sub != "" {
 				return nil, fmt.Errorf("第 %d 行: 不支持的节头 [%s]（[agents] 不含子节）", tbl.line, name)
@@ -942,13 +1035,18 @@ func (d *document) build() (*Config, error) {
 				return nil, fmt.Errorf("第 %d 行: 不支持的节头 [%s]（[guards] 不含子节）", tbl.line, name)
 			}
 			err = cfg.mapGuards(tbl)
+		case "rules":
+			if sub == "" {
+				return nil, fmt.Errorf("第 %d 行: rules 需要两段节头 [rules.<rule-name>]", tbl.line)
+			}
+			err = cfg.mapRuleConfig(sub, tbl)
 		case "verify":
 			if sub == "" {
 				return nil, fmt.Errorf("第 %d 行: verify 需要两段节头 [verify.<target>]", tbl.line)
 			}
 			err = cfg.mapTarget(sub, tbl)
 		default:
-			return nil, fmt.Errorf("第 %d 行: 未知配置节 [%s]（支持 [agents]、[guards]、[verify.<target>]）", tbl.line, name)
+			return nil, fmt.Errorf("第 %d 行: 未知配置节 [%s]（支持 [project]、[agents]、[guards]、[rules.<name>]、[verify.<target>]）", tbl.line, name)
 		}
 		if err != nil {
 			return nil, err

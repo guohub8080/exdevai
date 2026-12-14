@@ -54,7 +54,13 @@ func failLocations(out string) []string {
 }
 
 func TestRegistry(t *testing.T) {
-	want := []string{"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap", "ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish", "ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import", "ts-pkg-verdaccio"}
+	want := []string{
+		"git-lf", "no-tracked-bin", "py-utf8", "no-tmp-hardcode", "rust-no-unwrap",
+		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
+		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+		"ts-pkg-no-publish-registry", "ts-pkg-no-npmrc-registry", "ts-pkg-no-link",
+		"ts-pkg-verdaccio", "ts-pkg-verdaccio-probe",
+	}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Names() = %v, 期望 %v", got, want)
 	}
@@ -269,7 +275,7 @@ func TestTmpHardcode(t *testing.T) {
 		t.Errorf("未跟踪文件不应被扫描:\n%s", got)
 	}
 	var files []string
-	for i, ext := range []string{"py", "ts", "mts", "js", "mjs", "rs", "sh", "go"} {
+	for i, ext := range []string{"py", "ts", "mts", "js", "mjs", "rs", "sh", "go", "swift"} {
 		files = append(files, fmt.Sprintf("src/%d.%s", i, ext))
 	}
 	for _, rel := range files {

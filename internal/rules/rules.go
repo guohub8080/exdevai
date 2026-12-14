@@ -16,6 +16,26 @@ import (
 // DefaultMaxFindings 是每条规则最多打印的命中数，避免大仓库刷屏。
 const DefaultMaxFindings = 50
 
+// RuleConfig 是 exdevai.toml 中 [rules.<name>] 为单条规则声明的自选作用范围与参数。
+type RuleConfig struct {
+	Include []string // 可选 POSIX glob：该规则仅扫描命中路径（省略表示全仓）
+	Exclude []string // 可选 POSIX glob：该规则额外排除路径（与全局 guards.rules_exclude 叠加）
+	URL     string   // 可选探测地址（仅 ts-pkg-verdaccio-probe 支持，默认 http://127.0.0.1:4873）
+}
+
+// DefaultVerdaccioURL 是 ts-pkg-verdaccio-probe 的默认本地服务地址。
+const DefaultVerdaccioURL = "http://127.0.0.1:4873"
+
+// SupportsPathScope 报告规则 name 是否支持在 [rules.<name>] 中配置 include / exclude 路径范围。
+func SupportsPathScope(name string) bool {
+	return Valid(name) && name != "git-lf" && name != "ts-pkg-verdaccio-probe"
+}
+
+// SupportsProbeURL 报告规则 name 是否支持在 [rules.<name>] 中配置 url 探测地址。
+func SupportsProbeURL(name string) bool {
+	return name == "ts-pkg-verdaccio-probe"
+}
+
 // Rule 描述一条内置局部硬约束。
 type Rule struct {
 	Name        string
@@ -73,8 +93,24 @@ var registry = []Rule{
 		Description: "TS/JS 禁止从根 'es-toolkit' 导入，且 predicate 已有的 isXxx 不得经 compat 导入（行内 exdevai:allow-ts-es-toolkit-import 豁免）",
 	},
 	{
+		Name:        "ts-pkg-no-publish-registry",
+		Description: "TS npm 包原子规则：禁非 private 的 package.json 写死 publishConfig.registry（避免覆盖 CLI --registry）",
+	},
+	{
+		Name:        "ts-pkg-no-npmrc-registry",
+		Description: "TS npm 包原子规则：禁仓库 .npmrc 提交认证凭据或写死私有作用域源 / 本地 Verdaccio 地址（行内 exdevai:allow-ts-pkg-verdaccio 豁免）",
+	},
+	{
+		Name:        "ts-pkg-no-link",
+		Description: "TS npm 包原子规则：禁 package.json / pnpm-workspace.yaml / pnpm-lock.yaml 提交跨仓 link: 依赖（行内 exdevai:allow-ts-pkg-verdaccio 豁免）",
+	},
+	{
 		Name:        "ts-pkg-verdaccio",
-		Description: "TS npm 包本地 Verdaccio 发包规范（仅用于 TS 包开发，WebView/Web 应用勿启用）：禁 package.json 写死 publishConfig.registry、禁 .npmrc 提交凭据或写死私有/本地源、禁提交 link: 本地依赖（行内 exdevai:allow-ts-pkg-verdaccio 豁免）",
+		Description: "TS npm 包静态发包规范全集（等价以上 3 条原子规则；仅 TS 包启用，WebView/Web 应用勿启用）",
+	},
+	{
+		Name:        "ts-pkg-verdaccio-probe",
+		Description: "按项目自选的本地 Verdaccio 存活与 ~/.npmrc 路由探测（CI 环境自动跳过；默认 http://127.0.0.1:4873，可在 [rules.ts-pkg-verdaccio-probe] 设 url）",
 	},
 }
 
@@ -134,9 +170,10 @@ func (f Finding) Location() string {
 type Options struct {
 	Root        string
 	Out         io.Writer
-	MaxFindings int      // 每条规则最多打印的命中数；<= 0 时取 DefaultMaxFindings（AllHits 为 true 时忽略）
-	Exclude     []string // 可选 POSIX glob 数组：文件扫描类规则跳过匹配路径（git-lf 不受影响）
-	AllHits     bool     // true 时打印全部命中不截断，便于老项目全量摸底
+	MaxFindings int                   // 每条规则最多打印的命中数；<= 0 时取 DefaultMaxFindings（AllHits 为 true 时忽略）
+	Exclude     []string              // 可选 POSIX glob 数组：文件扫描类规则跳过匹配路径（git-lf 不受影响）
+	RuleConfigs map[string]RuleConfig // 可选单条规则自选作用范围与参数（[rules.<name>]）
+	AllHits     bool                  // true 时打印全部命中不截断，便于老项目全量摸底
 }
 
 // Run 依次执行 enabled 中的规则并打印明细，返回是否全部通过。
@@ -172,7 +209,12 @@ func Run(o Options, enabled []string) (bool, error) {
 		if !ok {
 			return false, fmt.Errorf("未知规则名 %q（合法规则见 exdevai rules list）", name)
 		}
-		findings, err := check(rule.Name, o.Root, files)
+		rc := o.RuleConfigs[name]
+		ruleFiles, err := filterRuleFiles(files, name, rc)
+		if err != nil {
+			return false, err
+		}
+		findings, err := check(rule.Name, o.Root, ruleFiles, rc, o.Out)
 		if err != nil {
 			return false, fmt.Errorf("规则 %s 执行失败: %w", name, err)
 		}
@@ -197,4 +239,30 @@ func Run(o Options, enabled []string) (bool, error) {
 		fmt.Fprintf(o.Out, "[INFO] 已启用 %d 条内置规则并全部通过: %s\n", len(enabled), strings.Join(enabled, ", "))
 	}
 	return passed, nil
+}
+
+// filterRuleFiles 按单条规则的 [rules.<name>] include/exclude 二次过滤文件列表。
+func filterRuleFiles(files []string, name string, rc RuleConfig) ([]string, error) {
+	if len(rc.Include) == 0 && len(rc.Exclude) == 0 {
+		return files, nil
+	}
+	includes, err := glob.CompileAll(rc.Include)
+	if err != nil {
+		return nil, fmt.Errorf("[rules.%s].include 含非法 glob: %w", name, err)
+	}
+	excludes, err := glob.CompileAll(rc.Exclude)
+	if err != nil {
+		return nil, fmt.Errorf("[rules.%s].exclude 含非法 glob: %w", name, err)
+	}
+	out := make([]string, 0, len(files))
+	for _, rel := range files {
+		if len(includes) > 0 && !glob.MatchAny(includes, rel) {
+			continue
+		}
+		if len(excludes) > 0 && glob.MatchAny(excludes, rel) {
+			continue
+		}
+		out = append(out, rel)
+	}
+	return out, nil
 }
