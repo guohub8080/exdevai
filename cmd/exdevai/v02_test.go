@@ -62,28 +62,31 @@ func TestKnowledgebaseCLI(t *testing.T) {
 	t.Setenv("EXDEVAI_KNOWLEDGEBASE_DIR", dir)
 	run := func(args ...string) (int, string, string) { return execCLI("", args...) }
 
-	// 空库不是错误
-	if code, out, errOut := run("knowledgebase", "index"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
-		t.Errorf("空库 index = (%d, %q, %q)", code, out, errOut)
+	// 空本机库传 --local-only 不是错误；默认（不传 --local-only）直接含内置共享卡
+	if code, out, errOut := run("knowledgebase", "index", "--local-only"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
+		t.Errorf("空库 index --local-only = (%d, %q, %q)", code, out, errOut)
 	}
 	// 用法错误一律 exit 2，且不产生任何落盘
 	for name, args := range map[string][]string{
-		"缺子命令":               {"knowledgebase"},
-		"未知子命令":              {"knowledgebase", "fly"},
-		"index 位置参数":         {"knowledgebase", "index", "x"},
-		"index 布尔选项带值":       {"knowledgebase", "index", "--inbox=yes"},
-		"search 缺关键词":        {"knowledgebase", "search"},
-		"search 关键词全空白":      {"knowledgebase", "search", " "},
-		"show 缺 id":          {"knowledgebase", "show"},
-		"add 缺标题":            {"knowledgebase", "add", "--body", "x"},
-		"add 缺正文":            {"knowledgebase", "add", "--title", "t"},
-		"add 位置参数":           {"knowledgebase", "add", "t"},
-		"未知选项":               {"knowledgebase", "index", "--verbose"},
-		"inbox 缺操作":          {"knowledgebase", "inbox"},
-		"inbox 未知操作":         {"knowledgebase", "inbox", "fly"},
-		"inbox approve 缺 id": {"knowledgebase", "inbox", "approve"},
-		"inbox reject 多余 id": {"knowledgebase", "inbox", "reject", "a", "b"},
-		"inbox list 位置参数":    {"knowledgebase", "inbox", "list", "x"},
+		"缺子命令":                   {"knowledgebase"},
+		"未知子命令":                  {"knowledgebase", "fly"},
+		"index 位置参数":             {"knowledgebase", "index", "x"},
+		"index 布尔选项带值":           {"knowledgebase", "index", "--inbox=yes"},
+		"index local-only 带值":    {"knowledgebase", "index", "--local-only=yes"},
+		"search 缺关键词":            {"knowledgebase", "search"},
+		"search 关键词全空白":          {"knowledgebase", "search", " "},
+		"search local-only 带值":   {"knowledgebase", "search", "rust", "--local-only=1"},
+		"show 缺 id":              {"knowledgebase", "show"},
+		"show local-only 带值":     {"knowledgebase", "show", "--local-only=1", "a"},
+		"add 缺标题":                {"knowledgebase", "add", "--body", "x"},
+		"add 缺正文":                {"knowledgebase", "add", "--title", "t"},
+		"add 位置参数":               {"knowledgebase", "add", "t"},
+		"未知选项":                   {"knowledgebase", "index", "--verbose"},
+		"inbox 缺操作":              {"knowledgebase", "inbox"},
+		"inbox 未知操作":             {"knowledgebase", "inbox", "fly"},
+		"inbox approve 缺 id":     {"knowledgebase", "inbox", "approve"},
+		"inbox reject 多余 id":     {"knowledgebase", "inbox", "reject", "a", "b"},
+		"inbox list 位置参数":        {"knowledgebase", "inbox", "list", "x"},
 	} {
 		code, out, errOut := run(args...)
 		expectUsage(t, name, code, out, errOut, "用法: exdevai knowledgebase")
@@ -140,10 +143,10 @@ func TestKnowledgebaseCLI(t *testing.T) {
 		}
 	}
 
-	// 目录：index 只看正式区；inbox list 等价于 index --inbox
-	code, out, _ = run("knowledgebase", "index")
+	// 目录：index --local-only 只看本机正式区；inbox list 等价于 index --inbox
+	code, out, _ = run("knowledgebase", "index", "--local-only")
 	if code != 0 || out != "| id | title | tags |\n|---|---|---|\n| direct-card | t |  |\n" {
-		t.Errorf("index = (%d, %q)", code, out)
+		t.Errorf("index --local-only = (%d, %q)", code, out)
 	}
 	proposalRow := "| " + id + " | Python open() 在 Windows 上 GBK 解码崩溃 | python, windows |\n"
 	inboxList := "| id | title | tags |\n|---|---|---|\n" + proposalRow
@@ -174,8 +177,8 @@ func TestKnowledgebaseCLI(t *testing.T) {
 	if code, out, _ = run("knowledgebase", "inbox", "list"); code != 0 || out != "[INFO] 收件箱为空\n" {
 		t.Errorf("入库后 inbox list = (%d, %q)", code, out)
 	}
-	if code, out, _ = run("knowledgebase", "index"); code != 0 || out != "| id | title | tags |\n|---|---|---|\n| direct-card | t |  |\n"+proposalRow {
-		t.Errorf("入库后 index = (%d, %q)", code, out)
+	if code, out, _ = run("knowledgebase", "index", "--local-only"); code != 0 || out != "| id | title | tags |\n|---|---|---|\n| direct-card | t |  |\n"+proposalRow {
+		t.Errorf("入库后 index --local-only = (%d, %q)", code, out)
 	}
 	card, err := os.ReadFile(formal)
 	if err != nil {
@@ -208,10 +211,10 @@ func TestKnowledgebaseCLI(t *testing.T) {
 
 	// --dir 覆盖环境变量；选项写在位置参数之后同样生效
 	other := filepath.Join(home, "other")
-	if code, out, _ := run("knowledgebase", "search", "gbk", "--dir", other); code != 0 || out != "[INFO] 没有匹配的经验卡\n" {
+	if code, out, _ := run("knowledgebase", "search", "gbk", "--local-only", "--dir", other); code != 0 || out != "[INFO] 没有匹配的经验卡\n" {
 		t.Errorf("--dir 覆盖环境变量 = (%d, %q)", code, out)
 	}
-	if code, out, _ := run("knowledgebase", "index", "--dir="+other); code != 0 || out != "[INFO] 知识库为空\n" {
+	if code, out, _ := run("knowledgebase", "index", "--local-only", "--dir="+other); code != 0 || out != "[INFO] 知识库为空\n" {
 		t.Errorf("--dir=<path> 形式 = (%d, %q)", code, out)
 	}
 	// --body-file
@@ -240,8 +243,11 @@ func TestKnowledgebaseDirResolutionCLI(t *testing.T) {
 	// 相对路径的环境变量基于当前目录；三个新命令在 Git 仓库之外同样可用
 	cwd := chdirTemp(t)
 	t.Setenv("EXDEVAI_KNOWLEDGEBASE_DIR", "dev_temp/knowledgebase_smoke")
-	if code, out, errOut := execCLI("", "knowledgebase", "index"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
-		t.Errorf("相对路径环境变量 + 仓库外运行 = (%d, %q, %q)", code, out, errOut)
+	if code, out, errOut := execCLI("", "knowledgebase", "index"); code != 0 || !strings.Contains(out, "| rust-multi-agent-build-tuning |") || errOut != "" {
+		t.Errorf("默认 index 应含内置共享卡 = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, errOut := execCLI("", "knowledgebase", "index", "--local-only"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
+		t.Errorf("相对路径环境变量 + --local-only + 仓库外运行 = (%d, %q, %q)", code, out, errOut)
 	}
 	if _, err := os.Stat(filepath.Join(cwd, "dev_temp")); !os.IsNotExist(err) {
 		t.Errorf("index 不应创建目录: %v", err)
@@ -259,8 +265,53 @@ func TestKnowledgebaseDirResolutionCLI(t *testing.T) {
 	code, _, errOut := execCLI("", "knowledgebase", "add", "--title", "t", "--body", "x")
 	expectUsage(t, "无法确定目录", code, "", errOut, "EXDEVAI_KNOWLEDGEBASE_DIR", "--dir")
 	// --dir 仍然可用
-	if code, out, _ := execCLI("", "knowledgebase", "index", "--dir", filepath.Join(cwd, "explicit")); code != 0 || out != "[INFO] 知识库为空\n" {
+	if code, out, _ := execCLI("", "knowledgebase", "index", "--local-only", "--dir", filepath.Join(cwd, "explicit")); code != 0 || out != "[INFO] 知识库为空\n" {
 		t.Errorf("--dir 应绕过主目录解析 = (%d, %q)", code, out)
+	}
+}
+
+// 全新空 HOME 下内置共享卡开箱即用；--local-only 只看本机；本机同 id 覆盖内置卡。
+func TestKnowledgebaseBuiltinAndLocalOnlyCLI(t *testing.T) {
+	isolateHome(t)
+	run := func(args ...string) (int, string, string) { return execCLI("", args...) }
+
+	// 默认 index / search / show 直接命中内置卡
+	code, out, errOut := run("knowledgebase", "index")
+	if code != 0 || errOut != "" {
+		t.Fatalf("默认 index = (%d, %q, %q)", code, out, errOut)
+	}
+	for _, id := range []string{"rust-multi-agent-build-tuning", "ts-local-verdaccio-registry", "ffmpeg-9-0-noautorotate-display-matrix"} {
+		if !strings.Contains(out, "| "+id+" |") {
+			t.Errorf("默认 index 缺少内置卡 %q:\n%s", id, out)
+		}
+	}
+	if code, out, errOut = run("knowledgebase", "search", "rust", "sccache"); code != 0 || errOut != "" || !strings.Contains(out, "| rust-multi-agent-build-tuning |") {
+		t.Errorf("默认 search 应命中内置 Rust 卡: (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, errOut = run("knowledgebase", "show", "rust-multi-agent-build-tuning"); code != 0 || errOut != "" || !strings.Contains(out, "CARGO_TARGET_DIR") {
+		t.Errorf("默认 show 应输出内置 Rust 卡全文: (%d, %q, %q)", code, out, errOut)
+	}
+
+	// --local-only 与 --inbox 不包含内置卡
+	if code, out, errOut = run("knowledgebase", "index", "--local-only"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
+		t.Errorf("--local-only 空本机库 = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, _, errOut = run("knowledgebase", "show", "--local-only", "rust-multi-agent-build-tuning"); code != 2 || !strings.Contains(errOut, "经验卡不存在") {
+		t.Errorf("show --local-only 不应回退内置卡: (%d, %q)", code, errOut)
+	}
+	if code, _, errOut = run("knowledgebase", "show", "--inbox", "rust-multi-agent-build-tuning"); code != 2 || !strings.Contains(errOut, "经验卡不存在") {
+		t.Errorf("show --inbox 不应回退内置卡: (%d, %q)", code, errOut)
+	}
+
+	// 本机同 id 覆盖内置卡
+	if code, _, errOut = run("knowledgebase", "add", "--id", "rust-multi-agent-build-tuning", "--title", "本机定制 Rust 卡", "--tags", "rust,custom", "--body", "本机覆盖正文", "--direct"); code != 0 {
+		t.Fatalf("本机覆盖 add 失败: (%d, %q)", code, errOut)
+	}
+	if code, out, _ = run("knowledgebase", "show", "rust-multi-agent-build-tuning"); code != 0 || !strings.Contains(out, "本机覆盖正文") || strings.Contains(out, "CARGO_TARGET_DIR") {
+		t.Errorf("show 应输出本机覆盖内容: (%d, %q)", code, out)
+	}
+	if code, out, _ = run("knowledgebase", "index"); code != 0 || strings.Count(out, "| rust-multi-agent-build-tuning |") != 1 || !strings.Contains(out, "| rust-multi-agent-build-tuning | 本机定制 Rust 卡 | rust, custom |") {
+		t.Errorf("index 应合并去重并显示本机覆盖标题:\n%s", out)
 	}
 }
 
@@ -382,8 +433,11 @@ func TestSkillCLI(t *testing.T) {
 func TestRepoFreeCommandsRunOutsideGitRepo(t *testing.T) {
 	isolateHome(t)
 	cwd := chdirTemp(t)
-	if code, out, errOut := execCLI("", "knowledgebase", "index"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
+	if code, out, errOut := execCLI("", "knowledgebase", "index"); code != 0 || !strings.Contains(out, "| rust-multi-agent-build-tuning |") || errOut != "" {
 		t.Errorf("knowledgebase 在仓库外 = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, errOut := execCLI("", "knowledgebase", "index", "--local-only"); code != 0 || out != "[INFO] 知识库为空\n" || errOut != "" {
+		t.Errorf("knowledgebase --local-only 在仓库外 = (%d, %q, %q)", code, out, errOut)
 	}
 	if code, out, errOut := execCLI("", "rules", "list"); code != 0 || strings.Contains(out, "当前仓库") || errOut != "" {
 		t.Errorf("rules list 在仓库外不应打印仓库相关提示: (%d, %q, %q)", code, out, errOut)
@@ -509,7 +563,8 @@ func TestKnowledgebaseNeverAbbreviated(t *testing.T) {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
-		isAsset := strings.HasPrefix(filepath.ToSlash(rel), "internal/templates/assets/")
+		slash := filepath.ToSlash(rel)
+		isAsset := strings.HasPrefix(slash, "internal/templates/assets/") || strings.HasPrefix(slash, "internal/knowledgebase/builtin/")
 		if strings.HasSuffix(name, "_test.go") || !(strings.HasSuffix(name, ".go") || name == "README.md" || isAsset) {
 			return nil
 		}

@@ -3,15 +3,16 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"github.com/guohub8080/exdevai/internal/knowledgebase"
 )
 
 // knowledgebaseSubUsage 是 knowledgebase 各子命令的用法（报错时原样提示）。
 var knowledgebaseSubUsage = map[string]string{
-	"index":  "用法: exdevai knowledgebase index [--inbox] [--dir <path>]",
-	"search": "用法: exdevai knowledgebase search <keyword...> [--dir <path>]",
-	"show":   "用法: exdevai knowledgebase show [--inbox] [--dir <path>] <id...>",
+	"index":  "用法: exdevai knowledgebase index [--inbox] [--local-only] [--dir <path>]",
+	"search": "用法: exdevai knowledgebase search <keyword...> [--local-only] [--dir <path>]",
+	"show":   "用法: exdevai knowledgebase show [--inbox] [--local-only] [--dir <path>] <id...>",
 	"add": "用法: exdevai knowledgebase add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] " +
 		"[--direct] [--dir <path>]",
 	"inbox": "用法: exdevai knowledgebase inbox <list | approve <id> | reject <id>> [--dir <path>]",
@@ -19,6 +20,9 @@ var knowledgebaseSubUsage = map[string]string{
 
 // knowledgebaseDirOptions 是全部 knowledgebase 子命令共用的 --dir 选项。
 var knowledgebaseDirOptions = []option{{name: "dir"}}
+
+// knowledgebaseReadOptions 是只读查询子命令（index / search / show）共用的 --local-only 与 --dir 选项。
+var knowledgebaseReadOptions = []option{{name: "local-only", boolean: true}, {name: "dir"}}
 
 // cmdKnowledgebase 实现柔性个人填坑库的 5 个子命令；与 Git 仓库无关，可在任意目录运行。
 // 知识库目录由包内解析：--dir 优先，其次环境变量 EXDEVAI_KNOWLEDGEBASE_DIR，再次 <home>/.exdevai/knowledgebase。
@@ -33,7 +37,7 @@ func (c *cli) cmdKnowledgebase(args []string) int {
 	}
 	switch sub {
 	case "index":
-		values, positional, err := parseOptions(usage, rest, append([]option{{name: "inbox", boolean: true}}, knowledgebaseDirOptions...))
+		values, positional, err := parseOptions(usage, rest, append([]option{{name: "inbox", boolean: true}}, knowledgebaseReadOptions...))
 		if err != nil {
 			return cliError(c.stderr, err)
 		}
@@ -44,7 +48,7 @@ func (c *cli) cmdKnowledgebase(args []string) int {
 			return knowledgebase.Index(o, flagOn(values, "inbox"))
 		})
 	case "search":
-		values, positional, err := parseOptions(usage, rest, knowledgebaseDirOptions)
+		values, positional, err := parseOptions(usage, rest, knowledgebaseReadOptions)
 		if err != nil {
 			return cliError(c.stderr, err)
 		}
@@ -55,7 +59,7 @@ func (c *cli) cmdKnowledgebase(args []string) int {
 			return knowledgebase.Search(o, positional)
 		})
 	case "show":
-		values, positional, err := parseOptions(usage, rest, append([]option{{name: "inbox", boolean: true}}, knowledgebaseDirOptions...))
+		values, positional, err := parseOptions(usage, rest, append([]option{{name: "inbox", boolean: true}}, knowledgebaseReadOptions...))
 		if err != nil {
 			return cliError(c.stderr, err)
 		}
@@ -90,7 +94,11 @@ func (c *cli) cmdKnowledgebase(args []string) int {
 // finishKnowledgebase 执行一个子命令：包内返回的错误统一映射为 exit 2。
 // 只有入参缺失或格式非法（*knowledgebase.UsageError）才附上用法提示；重名、不存在等状态错误保持原样，不刷屏。
 func (c *cli) finishKnowledgebase(usage string, values map[string]string, op func(knowledgebase.Options) error) int {
-	err := op(knowledgebase.Options{Dir: values["dir"], Out: c.stdout})
+	var builtin fs.FS
+	if !flagOn(values, "local-only") {
+		builtin = knowledgebase.BuiltinFS()
+	}
+	err := op(knowledgebase.Options{Dir: values["dir"], Out: c.stdout, BuiltinFS: builtin})
 	var usageErr *knowledgebase.UsageError
 	if errors.As(err, &usageErr) {
 		err = fmt.Errorf("%v（%s）", err, usage)

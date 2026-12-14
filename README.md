@@ -68,7 +68,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] \| close <id-or-path>` | 工单状态机：列表、基于模板签发（`base_commit` 取 HEAD）、归档为 `CLOSED` |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
-| `exdevai knowledgebase index \| search \| show \| add \| inbox` | 柔性个人填坑库：目录、检索、阅读、投递提案、收件箱审阅（可在任意目录运行） |
+| `exdevai knowledgebase index \| search \| show \| add \| inbox` | 柔性填坑库：内置共享卡（开箱即用）+ 本机增量覆盖（`--local-only` 只看本机），支持目录、检索、阅读、投递与收件箱审阅（可在任意目录运行） |
 | `exdevai skill print \| install [--dir <path>] [--force]` | 内置官方 Skill：原样输出 / 安装到 `~/.agents/skills/exdevai` |
 
 ## 内置局部硬约束（按需勾选）
@@ -115,17 +115,17 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode", "ts-pkg-verdaccio"]
 | `ts-pkg-verdaccio` | **TS 包静态全集（WebView/Web 应用勿启用）**：一键等价以上 3 条原子规则 | 同上；支持 `[rules.ts-pkg-verdaccio]` 限定目录 |
 | `ts-pkg-verdaccio-probe` | **按项目自选探测**：实测本地 Verdaccio `/-/ping` 与本机 `~/.npmrc` 路由/认证（默认 `http://127.0.0.1:4873`） | `CI=true` / `GITHUB_ACTIONS=true` 自动跳过；`[rules.ts-pkg-verdaccio-probe]` 可改 `url` |
 
-## 个人填坑库 knowledgebase
+## 填坑库 knowledgebase（内置共享 + 本机增量）
 
-纯文本经验卡（frontmatter `id` / `title` / `tags` / `created` + 短正文），默认存放于 `~/.exdevai/knowledgebase/`（环境变量 `EXDEVAI_KNOWLEDGEBASE_DIR` 或 `--dir` 覆盖），可自建 Git 仓跨平台同步；`tags` 只是检索线索，不做机械过滤。
+二进制通过 `//go:embed` 内置通用共享经验卡（源码位于 `internal/knowledgebase/builtin/`），新机器装完 `exdevai` 即开箱可查；同时保留本机目录 `~/.exdevai/knowledgebase/`（环境变量 `EXDEVAI_KNOWLEDGEBASE_DIR` 或 `--dir` 覆盖）用于日常增量沉淀。正式区查询默认合并两层、同 `id` 以本机为准（`--local-only` 只查本机）；`tags` 只是检索线索，不做机械过滤。
 
 ```sh
-exdevai knowledgebase index                                  # id | title | tags 目录，按 id 排序
-exdevai knowledgebase search gbk windows                     # 关键词命中 id/title/tags 记 2 分、正文 1 分；得分降序、id 升序
-exdevai knowledgebase show macos-node-watcher-case           # 打印全文；--inbox 查收件箱
-exdevai knowledgebase add --title "…" --tags "go,windows" --body "现象 / 根因 / 避坑做法"   # 默认进 inbox/ 待人工审阅
-exdevai knowledgebase inbox list | approve <id> | reject <id>                              # 审阅：入库或删除
-# add 的 id 只允许 [a-z0-9_-]（杜绝路径穿越），省略时由标题生成 kebab-case（纯中文标题退回时间戳）；重名 exit 2
+exdevai knowledgebase index                                  # id | title | tags 目录（内置 + 本机，加 --local-only 只看本机）
+exdevai knowledgebase search rust sccache                    # 关键词命中 id/title/tags 记 2 分、正文 1 分；得分降序、id 升序
+exdevai knowledgebase show rust-multi-agent-build-tuning     # 打印全文；--inbox 查本机收件箱，--local-only 只查本机
+exdevai knowledgebase add --title "…" --tags "go,windows" --body "现象 / 根因 / 避坑做法"   # 默认进本机 inbox/ 待人工审阅
+exdevai knowledgebase inbox list | approve <id> | reject <id>                              # 审阅：入本机正式区或删除
+# 本机沉淀出高价值通用卡后，脱敏放进 internal/knowledgebase/builtin/<id>.md 发版即可全端共享
 ```
 
 ## 退出码

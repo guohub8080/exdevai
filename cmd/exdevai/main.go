@@ -23,7 +23,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.4.0"
+const Version = "0.4.1"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -49,7 +49,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   hook pre-commit | pre-push | agent-guard
         硬拦截钩子：暂存区写锁 / 禁止 AI git push / Agent PreToolUse 守卫
   knowledgebase index | search | show | add | inbox
-        柔性个人填坑库：目录 / 检索 / 阅读 / 投递提案 / 收件箱审阅（默认 ~/.exdevai/knowledgebase）
+        柔性填坑库：内置共享经验卡 + 本机增量覆盖（默认 ~/.exdevai/knowledgebase，支持 --local-only 只看本机）
   rules list
         表格打印全部内置局部硬约束（在 exdevai.toml 的 [guards] 用 rules = [...] 按需勾选）
   skill print | install [--dir <path>] [--force]
@@ -80,7 +80,7 @@ var commandUsage = map[string]string{
 	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
 	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] | close <id-or-path>",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
-	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] | search <keyword...> | show [--inbox] <id...> | " +
+	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
 		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>>",
 	"rules": "用法: exdevai rules list",
 	"skill": "用法: exdevai skill print | install [--dir <path>] [--force]",

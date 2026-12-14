@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/guohub8080/exdevai/internal/frontmatter"
@@ -685,5 +686,138 @@ func TestUsageErrorsAreTyped(t *testing.T) {
 		if err == nil || isUsageErr(err) {
 			t.Errorf("%s: 状态错误不应是 UsageError，实际 (%T, %v)", name, err, err)
 		}
+	}
+}
+
+func TestBuiltinKnowledgebaseCardsValid(t *testing.T) {
+	fsys := BuiltinFS()
+	cards, err := listCardsFS(fsys)
+	if err != nil {
+		t.Fatalf("listCardsFS(BuiltinFS()) = %v", err)
+	}
+	if len(cards) != 18 {
+		t.Fatalf("内置共享卡数量 = %d, 期望 18", len(cards))
+	}
+	seen := make(map[string]bool, len(cards))
+	for _, c := range cards {
+		seen[c.ID] = true
+		if !ValidID(c.ID) {
+			t.Errorf("内置卡 id 非法: %q", c.ID)
+		}
+		raw, err := fs.ReadFile(fsys, c.ID+".md")
+		if err != nil {
+			t.Fatalf("读取内置卡 %s.md 失败: %v", c.ID, err)
+		}
+		if bytes.Contains(raw, []byte("\r")) {
+			t.Errorf("内置卡 %s.md 必须使用 LF 行尾", c.ID)
+		}
+		m, err := frontmatter.Parse(raw)
+		if err != nil {
+			t.Errorf("内置卡 %s.md frontmatter 解析失败: %v", c.ID, err)
+			continue
+		}
+		if gotID, _ := m.Get("id"); gotID != c.ID {
+			t.Errorf("内置卡 %s.md frontmatter id = %q, 期望 %q", c.ID, gotID, c.ID)
+		}
+		if strings.TrimSpace(c.Title) == "" || c.Title == "（无标题）" {
+			t.Errorf("内置卡 %s.md 缺少 title", c.ID)
+		}
+		if len(c.Tags) == 0 {
+			t.Errorf("内置卡 %s.md 缺少 tags", c.ID)
+		}
+		if created, _ := m.Get("created"); strings.TrimSpace(created) == "" {
+			t.Errorf("内置卡 %s.md 缺少 created", c.ID)
+		}
+		if strings.TrimSpace(c.Body) == "" {
+			t.Errorf("内置卡 %s.md 正文为空", c.ID)
+		}
+	}
+	for _, id := range []string{"rust-multi-agent-build-tuning", "ts-local-verdaccio-registry", "ffmpeg-9-0-noautorotate-display-matrix"} {
+		if !seen[id] {
+			t.Errorf("内置共享库应包含 %q", id)
+		}
+	}
+	// 确认脱敏：ts-local-verdaccio-registry 不含个人 GitHub 用户名
+	if raw, err := fs.ReadFile(fsys, "ts-local-verdaccio-registry.md"); err != nil || bytes.Contains(raw, []byte("guohub8080")) {
+		t.Errorf("ts-local-verdaccio-registry.md 应脱敏个人用户名: err=%v", err)
+	}
+}
+
+func TestBuiltinMergeLocalOverrideAndInboxIsolation(t *testing.T) {
+	o, out, dir := newStore(t)
+	o.Dir = filepath.Join(dir, "empty-local") // 尚不存在
+	o.BuiltinFS = fstest.MapFS{
+		"alpha-shared.md": &fstest.MapFile{
+			Data: []byte("---\nid: alpha-shared\ntitle: 内置 Alpha 经验\ntags: [rust, cargo]\ncreated: 2026-12-11\n---\r\n\r\n内置正文 sccache\r\n"),
+		},
+		"zeta-shared.md": &fstest.MapFile{
+			Data: []byte("---\nid: zeta-shared\ntitle: 内置 Zeta 经验\ntags: [go]\ncreated: 2026-12-11\n---\n\n内置 Zeta 正文\n"),
+		},
+	}
+
+	// 1) 空本机目录下，正式区直接可见内置卡且不落盘
+	if err := Index(o, false); err != nil {
+		t.Fatalf("Index 失败: %v", err)
+	}
+	wantIndex := "| id | title | tags |\n|---|---|---|\n| alpha-shared | 内置 Alpha 经验 | rust, cargo |\n| zeta-shared | 内置 Zeta 经验 | go |\n"
+	if out.String() != wantIndex {
+		t.Errorf("Index = %q, 期望 %q", out.String(), wantIndex)
+	}
+	if _, err := os.Stat(o.Dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("只读 Index 不应创建本机目录: %v", err)
+	}
+
+	// 2) 收件箱严格隔离：不混入内置卡，show --inbox 也查不到内置卡
+	out.Reset()
+	if err := InboxList(o); err != nil || out.String() != "[INFO] 收件箱为空\n" {
+		t.Errorf("InboxList 不应混入内置卡: (%v, %q)", err, out.String())
+	}
+	if err := Show(o, true, []string{"alpha-shared"}); err == nil || !strings.Contains(err.Error(), "收件箱") {
+		t.Errorf("Show --inbox 不应回退到内置卡: %v", err)
+	}
+
+	// 3) Search 与 Show 命中内置卡（CRLF 规范化为 LF）
+	out.Reset()
+	if err := Search(o, []string{"sccache"}); err != nil || !strings.Contains(out.String(), "| alpha-shared | 1 | 内置 Alpha 经验 | rust, cargo |") {
+		t.Errorf("Search 应命中内置卡: (%v, %q)", err, out.String())
+	}
+	out.Reset()
+	if err := Show(o, false, []string{"alpha-shared"}); err != nil || strings.Contains(out.String(), "\r") || !strings.Contains(out.String(), "内置正文 sccache\n") {
+		t.Errorf("Show 应返回规范化 LF 的内置卡: (%v, %q)", err, out.String())
+	}
+
+	// 4) add 自动生成的 id 避开内置卡重名（追加时间戳，避免意外遮蔽内置卡）
+	out.Reset()
+	if err := Add(o, AddOptions{Title: "alpha shared", Body: "新卡正文"}); err != nil {
+		t.Fatalf("自动 id Add 失败: %v", err)
+	}
+	wantAuto := "alpha-shared-" + fixedTime.Format("20060102-150405")
+	if !strings.Contains(out.String(), wantAuto+".md") {
+		t.Errorf("自动生成 id 应避开内置卡并追加时间戳 %q，实际: %q", wantAuto, out.String())
+	}
+
+	// 5) 显式 --id 允许本机覆盖内置卡（经 inbox approve 入库后在 Index / Search / Show 全面生效）
+	out.Reset()
+	if err := Add(o, AddOptions{ID: "alpha-shared", Title: "本机覆盖 Alpha", Tags: "rust, override", Body: "本机覆盖正文"}); err != nil {
+		t.Fatalf("显式 --id 覆盖内置卡应允许写入收件箱: %v", err)
+	}
+	out.Reset()
+	if err := Approve(o, "alpha-shared"); err != nil {
+		t.Fatalf("Approve 覆盖内置卡失败: %v", err)
+	}
+	out.Reset()
+	if err := Index(o, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), "| alpha-shared |") != 1 || !strings.Contains(out.String(), "| alpha-shared | 本机覆盖 Alpha | rust, override |") {
+		t.Errorf("本机卡应覆盖而非重复内置卡:\n%s", out.String())
+	}
+	out.Reset()
+	if err := Show(o, false, []string{"alpha-shared"}); err != nil || !strings.Contains(out.String(), "本机覆盖正文") || strings.Contains(out.String(), "内置正文") {
+		t.Errorf("Show 应优先输出本机覆盖卡: (%v, %q)", err, out.String())
+	}
+	out.Reset()
+	if err := Search(o, []string{"sccache"}); err != nil || out.String() != "[INFO] 没有匹配的经验卡\n" {
+		t.Errorf("Search 应按本机覆盖后的正文匹配: (%v, %q)", err, out.String())
 	}
 }

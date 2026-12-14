@@ -75,7 +75,9 @@ func Add(o Options, a AddOptions) error {
 	switch {
 	case id == "":
 		exists := func(candidate string) bool {
-			return cardExists(root, candidate) || cardExists(filepath.Join(root, InboxDir), candidate)
+			return cardExists(root, candidate) ||
+				cardExists(filepath.Join(root, InboxDir), candidate) ||
+				builtinCardExists(o.BuiltinFS, candidate)
 		}
 		if id, err = generateID(title, now, exists); err != nil {
 			return err
@@ -223,6 +225,15 @@ func cardPath(dir, id string) string { return filepath.Join(dir, id+".md") }
 // cardExists 报告 dir 下是否存在 id 对应的经验卡（普通文件、目录或符号链接均算占用）。
 func cardExists(dir, id string) bool {
 	_, err := os.Lstat(cardPath(dir, id))
+	return err == nil
+}
+
+// builtinCardExists 报告只读内置共享卡集合中是否存在 id 对应的经验卡。
+func builtinCardExists(fsys fs.FS, id string) bool {
+	if fsys == nil {
+		return false
+	}
+	_, err := fs.Stat(fsys, id+".md")
 	return err == nil
 }
 

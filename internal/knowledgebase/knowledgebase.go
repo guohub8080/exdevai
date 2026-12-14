@@ -1,8 +1,9 @@
-// Package knowledgebase 实现柔性个人填坑库：纯文本 Markdown 经验卡 + 极简 YAML frontmatter。
+// Package knowledgebase 实现柔性填坑库：内置共享经验卡 + 本机增量覆盖（纯文本 Markdown + 极简 YAML frontmatter）。
 //
-// 存储目录默认 <home>/.exdevai/knowledgebase，可用环境变量 EXDEVAI_KNOWLEDGEBASE_DIR 覆盖：
-// 正式经验卡位于 <dir>/<id>.md，待审提案位于 <dir>/inbox/<id>.md。目录本身可以是独立 Git 仓库，
-// 由使用者自行跨 macOS / Windows 同步。tags 只作语义检索线索，本包不做任何刚性过滤。
+// 本机存储目录默认 <home>/.exdevai/knowledgebase，可用环境变量 EXDEVAI_KNOWLEDGEBASE_DIR 覆盖：
+// 正式经验卡位于 <dir>/<id>.md，待审提案位于 <dir>/inbox/<id>.md。
+// 正式区读取（Index / Search / Show）支持通过 Options.BuiltinFS 叠加只读内置共享卡，同 id 时本机优先覆盖内置；
+// 收件箱与写入操作仅作用于本机目录。tags 只作语义检索线索，本包不做任何刚性过滤。
 package knowledgebase
 
 import (
@@ -42,9 +43,10 @@ func usageErrorf(format string, args ...any) error {
 
 // Options 是各子命令的公共入参。
 type Options struct {
-	Dir string           // 知识库根目录；为空时按 DefaultDir 解析
-	Out io.Writer        // 标准输出
-	Now func() time.Time // 写入 created 与生成时间戳 id 所用的时间源；为空时取 time.Now
+	Dir       string           // 本机知识库根目录；为空时按 DefaultDir 解析
+	Out       io.Writer        // 标准输出
+	Now       func() time.Time // 写入 created 与生成时间戳 id 所用的时间源；为空时取 time.Now
+	BuiltinFS fs.FS            // 只读内置共享经验卡集合（根下直接放 *.md）；nil 时仅读本机目录
 }
 
 // DefaultDir 返回知识库根目录：环境变量 EXDEVAI_KNOWLEDGEBASE_DIR 优先，其次 <home>/.exdevai/knowledgebase。
@@ -164,6 +166,67 @@ func listCards(dir string) ([]Card, error) {
 	return cards, nil
 }
 
+// listCardsFS 读取只读文件系统根目录下的全部 *.md 经验卡；fsys 为 nil 时返回空切片。
+func listCardsFS(fsys fs.FS) ([]Card, error) {
+	if fsys == nil {
+		return nil, nil
+	}
+	entries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		return nil, err
+	}
+	var cards []Card
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".md") {
+			continue
+		}
+		raw, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return nil, err
+		}
+		if !utf8.Valid(raw) {
+			continue
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		cards = append(cards, parseCard(strings.TrimSuffix(name, ".md"), text))
+	}
+	sort.Slice(cards, func(i, j int) bool { return cards[i].ID < cards[j].ID })
+	return cards, nil
+}
+
+// listFormalCards 合并内置共享卡与本机正式卡（同 id 时本机覆盖内置），按 id 升序返回。
+func listFormalCards(o Options) ([]Card, error) {
+	dir, err := o.area(false)
+	if err != nil {
+		return nil, err
+	}
+	localCards, err := listCards(dir)
+	if err != nil {
+		return nil, fmt.Errorf("读取知识库目录失败: %w", err)
+	}
+	if o.BuiltinFS == nil {
+		return localCards, nil
+	}
+	builtinCards, err := listCardsFS(o.BuiltinFS)
+	if err != nil {
+		return nil, fmt.Errorf("读取内置知识库失败: %w", err)
+	}
+	merged := make(map[string]Card, len(builtinCards)+len(localCards))
+	for _, c := range builtinCards {
+		merged[c.ID] = c
+	}
+	for _, c := range localCards {
+		merged[c.ID] = c
+	}
+	cards := make([]Card, 0, len(merged))
+	for _, c := range merged {
+		cards = append(cards, c)
+	}
+	sort.Slice(cards, func(i, j int) bool { return cards[i].ID < cards[j].ID })
+	return cards, nil
+}
+
 // cell 把文本转为表格单元：竖线与换行会破坏 Markdown 表格结构。
 func cell(s string) string {
 	s = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(s)
@@ -172,16 +235,25 @@ func cell(s string) string {
 
 func tagsText(tags []string) string { return strings.Join(tags, ", ") }
 
-// Index 表格打印经验卡目录（id | title | tags，按 id 排序）；inbox 为 true 时列出待审提案。
-// 为空时打印 [INFO] 并正常返回：空库不是错误。
+// Index 表格打印经验卡目录（id | title | tags，按 id 排序）；inbox 为 true 时仅列出本机待审提案。
+// 正式区默认合并 Options.BuiltinFS 与本机目录（同 id 本机优先）；为空时打印 [INFO] 并正常返回。
 func Index(o Options, inbox bool) error {
-	dir, err := o.area(inbox)
-	if err != nil {
-		return err
-	}
-	cards, err := listCards(dir)
-	if err != nil {
-		return fmt.Errorf("读取知识库目录失败: %w", err)
+	var (
+		cards []Card
+		err   error
+	)
+	if inbox {
+		var dir string
+		if dir, err = o.area(true); err != nil {
+			return err
+		}
+		if cards, err = listCards(dir); err != nil {
+			return fmt.Errorf("读取知识库目录失败: %w", err)
+		}
+	} else {
+		if cards, err = listFormalCards(o); err != nil {
+			return err
+		}
 	}
 	if len(cards) == 0 {
 		if inbox {
@@ -212,13 +284,9 @@ func Search(o Options, keywords []string) error {
 	if len(kws) == 0 {
 		return usageError("search 需要至少一个非空关键词")
 	}
-	dir, err := o.area(false)
+	cards, err := listFormalCards(o)
 	if err != nil {
 		return err
-	}
-	cards, err := listCards(dir)
-	if err != nil {
-		return fmt.Errorf("读取知识库目录失败: %w", err)
 	}
 	type hit struct {
 		card  Card
@@ -275,6 +343,13 @@ func Show(o Options, inbox bool, ids []string) error {
 			return usageErrorf("非法经验卡 id %q（不能为空、不能以 . 开头、不能含路径分隔符）", ref)
 		}
 		raw, err := os.ReadFile(cardPath(dir, id))
+		if errors.Is(err, fs.ErrNotExist) && !inbox && o.BuiltinFS != nil {
+			if b, bErr := fs.ReadFile(o.BuiltinFS, id+".md"); bErr == nil {
+				raw, err = []byte(strings.ReplaceAll(string(b), "\r\n", "\n")), nil
+			} else if !errors.Is(bErr, fs.ErrNotExist) {
+				return bErr
+			}
+		}
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			missing = append(missing, id)
