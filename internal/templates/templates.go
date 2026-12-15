@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/guohub8080/exdevai/internal/gitutil"
@@ -28,6 +29,17 @@ type InitOptions struct {
 	Spec          bool   // 在仓库生成极简 spec/README.md 技术规格大纲骨架
 	Force         bool   // 覆盖已存在的脚手架文件
 	Preset        string // 语言预设，支持逗号组合（go / rust / py / ts / ts-pkg，如 "rust,ts"）
+}
+
+// SyncOptions 是 exdevai sync 的选项。
+// 无论如何绝不改动 exdevai.toml、AGENTS.md、spec/、.gitignore 与活跃工单；
+// 未传任何目标标志时，仅自动刷新仓库内已存在的托管脚手架文件。
+type SyncOptions struct {
+	Hooks         bool // 刷新或补齐 .githooks/pre-commit 与 .githooks/pre-push（0755）
+	ActivateHooks bool // 同步钩子并写入 git config core.hooksPath .githooks（隐含 Hooks）
+	Skill         bool // 刷新或补齐 .agents/skills/exdevai/SKILL.md
+	Template      bool // 刷新或补齐 handoffs/TEMPLATE.md 与 handoffs/README.md
+	All           bool // 等价于 Hooks + Skill + Template（不隐含 ActivateHooks）
 }
 
 const (
@@ -121,9 +133,10 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 			scaffold{".githooks/pre-push", PrePush(), 0o755},
 		)
 	}
+	selective := opt.Hooks || opt.Skill || opt.Agents || opt.Spec
 	for _, f := range files {
 		path := filepath.Join(root, filepath.FromSlash(f.rel))
-		_, statErr := os.Lstat(path)
+		info, statErr := os.Lstat(path)
 		switch {
 		case statErr == nil && !opt.Force:
 			fmt.Fprintf(out, "[INFO] 已存在，跳过: %s\n", f.rel)
@@ -132,6 +145,9 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 				fmt.Fprintf(out, "[INFO] 预设 %s 未改动已有 exdevai.toml；请手动在 [guards] 加入 %s，并按需追加:\n%s\n",
 					strings.Join(presets, ","), presetRulesLine(presets, rules), verifyBlocks)
 			}
+			continue
+		case statErr == nil && opt.Force && f.rel == "exdevai.toml" && !info.IsDir() && selective && opt.Preset == "":
+			fmt.Fprintln(out, "[INFO] 已保留现有配置: exdevai.toml（仅在裸执行 exdevai init --force 或搭配 --preset 时覆盖；刷新托管脚手架请使用 exdevai sync）")
 			continue
 		case statErr != nil && !errors.Is(statErr, fs.ErrNotExist):
 			return fmt.Errorf("检查 %s: %w", f.rel, statErr)
@@ -168,6 +184,104 @@ func Init(root string, opt InitOptions, out io.Writer) error {
 		}
 	}
 	fmt.Fprintf(out, "[OK] exdevai 初始化完成: %s\n", root)
+	return nil
+}
+
+// Sync 安全刷新托管脚手架（Git Hooks、项目级 Skill、工单模板），绝不触碰 exdevai.toml / AGENTS.md / spec/。
+func Sync(root string, opt SyncOptions, out io.Writer) error {
+	if opt.ActivateHooks {
+		opt.Hooks = true
+	}
+	if opt.All {
+		opt.Hooks = true
+		opt.Skill = true
+		opt.Template = true
+	}
+	explicit := opt.Hooks || opt.Skill || opt.Template
+	var files []scaffold
+	if explicit {
+		if opt.Template {
+			files = append(files,
+				scaffold{"handoffs/README.md", HandoffREADME(), 0o644},
+				scaffold{"handoffs/TEMPLATE.md", HandoffTemplate(), 0o644},
+			)
+		}
+		if opt.Skill {
+			files = append(files, scaffold{SkillRel, SkillMD(), 0o644})
+		}
+		if opt.Hooks {
+			files = append(files,
+				scaffold{".githooks/pre-commit", PreCommit(), 0o755},
+				scaffold{".githooks/pre-push", PrePush(), 0o755},
+			)
+		}
+	} else {
+		for _, cand := range []scaffold{
+			{"handoffs/README.md", HandoffREADME(), 0o644},
+			{"handoffs/TEMPLATE.md", HandoffTemplate(), 0o644},
+			{SkillRel, SkillMD(), 0o644},
+		} {
+			if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(cand.rel))); err == nil {
+				files = append(files, cand)
+			}
+		}
+		_, pcErr := os.Lstat(filepath.Join(root, ".githooks", "pre-commit"))
+		_, ppErr := os.Lstat(filepath.Join(root, ".githooks", "pre-push"))
+		if pcErr == nil || ppErr == nil {
+			files = append(files,
+				scaffold{".githooks/pre-commit", PreCommit(), 0o755},
+				scaffold{".githooks/pre-push", PrePush(), 0o755},
+			)
+		}
+		if len(files) == 0 {
+			fmt.Fprintln(out, "[INFO] 未检测到已安装的托管脚手架（如需全量刷新或补齐请加 --all，或首次接入执行 exdevai init）")
+			return nil
+		}
+	}
+	for _, f := range files {
+		path := filepath.Join(root, filepath.FromSlash(f.rel))
+		info, statErr := os.Lstat(path)
+		if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return fmt.Errorf("检查 %s: %w", f.rel, statErr)
+		}
+		if statErr == nil {
+			if info.IsDir() {
+				return fmt.Errorf("目标路径被目录占用: %s", f.rel)
+			}
+			cur, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("读取 %s: %w", f.rel, err)
+			}
+			permOK := f.mode&0o111 == 0 || runtime.GOOS == "windows" || info.Mode().Perm()&0o111 == 0o111
+			if bytes.Equal(cur, f.data) && permOK {
+				fmt.Fprintf(out, "[INFO] 已是最新，跳过: %s\n", f.rel)
+				continue
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return fmt.Errorf("创建目录: %w", err)
+		}
+		if err := os.WriteFile(path, f.data, f.mode); err != nil {
+			return fmt.Errorf("写入 %s: %w", f.rel, err)
+		}
+		if f.mode&0o111 != 0 {
+			if err := os.Chmod(path, f.mode); err != nil {
+				return fmt.Errorf("设置 %s 可执行位: %w", f.rel, err)
+			}
+		}
+		if statErr == nil {
+			fmt.Fprintf(out, "[OK] 已同步: %s\n", f.rel)
+		} else {
+			fmt.Fprintf(out, "[OK] 已创建: %s\n", f.rel)
+		}
+	}
+	if opt.ActivateHooks {
+		if err := gitutil.SetConfig(root, "core.hooksPath", ".githooks"); err != nil {
+			return fmt.Errorf("激活 Git Hooks 失败: %w", err)
+		}
+		fmt.Fprintln(out, "[OK] 已激活 Git Hooks: git config core.hooksPath .githooks")
+	}
+	fmt.Fprintln(out, "[OK] exdevai 脚手架同步完成（未改动 exdevai.toml / AGENTS.md / spec/）")
 	return nil
 }
 

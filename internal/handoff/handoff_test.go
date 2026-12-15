@@ -238,3 +238,100 @@ func TestSplitList(t *testing.T) {
 		t.Errorf("空输入应为空: %q", got)
 	}
 }
+
+func TestDependsStatusCloseRefreshAndSyncBase(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, ".gitignore", "dev_temp/\n")
+	head1 := repo.Commit(t, "seed", ".gitignore")
+
+	// 签发前置工单 up-001 与依赖它的下游工单 down-002
+	run(t, func(o *bytes.Buffer) error {
+		return New(repo.Root, NewOptions{ID: "up-001", Owner: "w1", Write: []string{"pkg1/**"}}, o)
+	})
+	run(t, func(o *bytes.Buffer) error {
+		return New(repo.Root, NewOptions{ID: "down-002", Owner: "w2", Write: []string{"pkg2/**"}, Depends: []string{"up-001"}}, o)
+	})
+	// 非法 --depends 拒绝
+	for _, bad := range [][]string{{"down-003"}, {"../evil"}, {"up-001", "up-001"}} {
+		if err := mustFail(t, func(o *bytes.Buffer) error {
+			return New(repo.Root, NewOptions{ID: "down-003", Depends: bad}, o)
+		}); err == nil {
+			t.Errorf("非法 depends=%v 应报错", bad)
+		}
+	}
+
+	// Status：有工单声明 depends_on 时追加 depends_on 列并展示 WAIT
+	got := run(t, func(o *bytes.Buffer) error { return Status(repo.Root, o) })
+	for _, want := range []string{
+		"| id | status | owner | platforms | writable_paths | depends_on |",
+		"| up-001 | OPEN | w1 | any | pkg1/** | - |",
+		"| down-002 | OPEN | w2 | any | pkg2/** | WAIT (up-001:OPEN) |",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Status 应包含 %q:\n%s", want, got)
+		}
+	}
+
+	// 新提交进入主干，再带 --refresh-dependents 归档 up-001 → down-002 的 base_commit 自动刷新，且 Status 变为 READY
+	repo.Write(t, "pkg1/a.go", "package pkg1\n")
+	head2 := repo.Commit(t, "merge up-001", "pkg1/a.go")
+
+	// 再建一张 IN_PROGRESS 依赖单，验证 --refresh-dependents 跳过已在施工中的工单
+	run(t, func(o *bytes.Buffer) error {
+		return New(repo.Root, NewOptions{ID: "down-wip", Owner: "w3", Write: []string{"pkg3/**"}, Depends: []string{"up-001"}}, o)
+	})
+	wipPath := "handoffs/active/down-wip.md"
+	wipData := []byte(repo.Read(t, wipPath))
+	wipData, err := frontmatter.UpdateStatus(wipData, frontmatter.StatusInProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wipData, err = frontmatter.UpdateScalar(wipData, "base_commit", frontmatter.Scalar(head1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.Write(t, wipPath, string(wipData))
+
+	closeOut := run(t, func(o *bytes.Buffer) error {
+		return CloseWithOptions(repo.Root, "up-001", CloseOptions{RefreshDependents: true}, o)
+	})
+	if !strings.Contains(closeOut, "[OK] 已刷新工单 base_commit: handoffs/active/down-002.md（"+head1+" → "+head2+"）") {
+		t.Errorf("应刷新 down-002 的 base_commit:\n%s", closeOut)
+	}
+	if !strings.Contains(closeOut, "下游工单 down-wip 当前状态为 IN_PROGRESS，跳过刷新 base_commit") {
+		t.Errorf("应跳过 IN_PROGRESS 下游工单:\n%s", closeOut)
+	}
+	tk2, err := frontmatter.LoadTicket(filepath.Join(repo.Root, "handoffs", "active", "down-002.md"))
+	if err != nil || tk2.BaseCommit != head2 {
+		t.Fatalf("down-002 base_commit = %q, 期望 %q (err=%v)", tk2.BaseCommit, head2, err)
+	}
+	tkWip, _ := frontmatter.LoadTicket(filepath.Join(repo.Root, "handoffs", "active", "down-wip.md"))
+	if tkWip.BaseCommit != head1 {
+		t.Errorf("down-wip base_commit 不应被修改，实际 %q", tkWip.BaseCommit)
+	}
+
+	got = run(t, func(o *bytes.Buffer) error { return Status(repo.Root, o) })
+	if !strings.Contains(got, "| down-002 | OPEN | w2 | any | pkg2/** | READY (up-001) |") {
+		t.Errorf("归档后 down-002 应显示 READY:\n%s", got)
+	}
+
+	// 新提交后测试 SyncBase（--all 只刷 OPEN/DRAFT，显式 id 可刷任意活跃工单，幂等提示）
+	repo.Write(t, "pkg1/b.go", "package pkg1\n")
+	head3 := repo.Commit(t, "next", "pkg1/b.go")
+	syncAllOut := run(t, func(o *bytes.Buffer) error { return SyncBase(repo.Root, "", true, o) })
+	if !strings.Contains(syncAllOut, "handoffs/active/down-002.md（"+head2+" → "+head3+"）") || strings.Contains(syncAllOut, "down-wip") {
+		t.Errorf("SyncBase --all 应仅刷新 OPEN/DRAFT:\n%s", syncAllOut)
+	}
+	againOut := run(t, func(o *bytes.Buffer) error { return SyncBase(repo.Root, "down-002", false, o) })
+	if !strings.Contains(againOut, "base_commit 已是最新 ("+head3+")") {
+		t.Errorf("重复 SyncBase 应提示已是最新:\n%s", againOut)
+	}
+	// 不带 --refresh-dependents 关闭时提示下游待开工工单
+	run(t, func(o *bytes.Buffer) error {
+		return New(repo.Root, NewOptions{ID: "down-004", Write: []string{"pkg4/**"}, Depends: []string{"down-002"}}, o)
+	})
+	hintOut := run(t, func(o *bytes.Buffer) error { return Close(repo.Root, "down-002", o) })
+	if !strings.Contains(hintOut, "[INFO] 发现依赖 down-002 的待开工工单: down-004") {
+		t.Errorf("默认 Close 应提示依赖它的待开工工单:\n%s", hintOut)
+	}
+}

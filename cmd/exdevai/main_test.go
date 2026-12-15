@@ -49,7 +49,7 @@ func TestVersionAndHelp(t *testing.T) {
 		}
 	}
 	// 子命令帮助
-	for _, cmd := range []string{"init", "check", "scope", "verify", "handoff", "hook", "knowledgebase", "rules", "skill"} {
+	for _, cmd := range []string{"init", "sync", "check", "scope", "verify", "handoff", "hook", "knowledgebase", "rules", "skill"} {
 		if code, out, _ := execCLI("", cmd, "-h"); code != 0 || !strings.HasPrefix(out, "用法: exdevai "+cmd) {
 			t.Errorf("%s -h = (%d, %q)", cmd, code, out)
 		}
@@ -278,6 +278,79 @@ func TestHandoffCommands(t *testing.T) {
 	}
 	if code, _, _ := run("check"); code != 0 {
 		t.Errorf("签发工单后 check 应通过: %d", code)
+	}
+	// --depends + close --refresh-dependents + sync-base CLI 闭环
+	if code, out, errOut := run("handoff", "new", "core-003-down", "--depends", "core-002-x", "--write", "docs/**"); code != 0 || !strings.Contains(out, "core-003-down.md") {
+		t.Fatalf("new --depends = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, _ := run("handoff", "status"); code != 0 || !strings.Contains(out, "WAIT (core-002-x:OPEN)") {
+		t.Errorf("status 应展示 WAIT 依赖: (%d, %q)", code, out)
+	}
+	repo.Write(t, "cmd/new.go", "package cmd\n")
+	nextHead := repo.Commit(t, "advance head", "cmd/new.go")
+	if code, out, errOut := run("handoff", "close", "core-002-x", "--refresh-dependents"); code != 0 || !strings.Contains(out, "已刷新工单 base_commit") {
+		t.Fatalf("close --refresh-dependents = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, _ := run("handoff", "status"); code != 0 || !strings.Contains(out, "READY (core-002-x)") {
+		t.Errorf("close 后 status 应展示 READY: (%d, %q)", code, out)
+	}
+	if tk3, err := frontmatter.LoadTicket(repo.Abs("handoffs/active/core-003-down.md")); err != nil || tk3.BaseCommit != nextHead {
+		t.Errorf("core-003-down base_commit = %q, 期望 %q (err=%v)", tk3.BaseCommit, nextHead, err)
+	}
+	repo.Write(t, "cmd/new2.go", "package cmd\n")
+	head3 := repo.Commit(t, "advance head 2", "cmd/new2.go")
+	if code, out, errOut := run("handoff", "sync-base", "--all"); code != 0 || !strings.Contains(out, head3) {
+		t.Fatalf("handoff sync-base --all = (%d, %q, %q)", code, out, errOut)
+	}
+	if code, _, _ := run("handoff", "sync-base"); code != 2 {
+		t.Errorf("sync-base 缺参数应返回 2，实际 %d", code)
+	}
+}
+
+func TestSyncAndLocalVerifyCLI(t *testing.T) {
+	repo := newRepo(t)
+	run := func(args ...string) (int, string, string) {
+		return execCLI("", append([]string{"--root", repo.Root}, args...)...)
+	}
+	if code, _, errOut := run("init", "--all"); code != 0 {
+		t.Fatalf("init --all = (%d, %q)", code, errOut)
+	}
+	const customTOML = "[verify.localtest]\nsteps = [ { cmd = \"exdevai-local-tool\" } ]\n"
+	repo.Write(t, "exdevai.toml", customTOML)
+	repo.Write(t, ".agents/skills/exdevai/SKILL.md", "stale skill\n")
+
+	// sync 刷新 Skill 但绝不改写 exdevai.toml
+	if code, out, errOut := run("sync"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已同步: .agents/skills/exdevai/SKILL.md") {
+		t.Fatalf("sync = (%d, %q, %q)", code, out, errOut)
+	}
+	if repo.Read(t, "exdevai.toml") != customTOML {
+		t.Fatalf("sync 不得改动 exdevai.toml")
+	}
+	if code, _, _ := run("sync", "extra"); code != 2 {
+		t.Errorf("sync 带位置参数应返回 2，实际 %d", code)
+	}
+
+	// dev_temp/exdevai.local.toml 通过 prepend_path 注入临时工具目录并实际执行成功
+	toolDir := filepath.Join(repo.Root, "dev_temp", "local_bin")
+	if err := os.MkdirAll(toolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toolPath := filepath.Join(toolDir, "exdevai-local-tool")
+	toolBody := "#!/bin/sh\necho local-ok\n"
+	if runtime.GOOS == "windows" {
+		toolPath += ".cmd"
+		toolBody = "@echo local-ok\r\n"
+	}
+	if err := os.WriteFile(toolPath, []byte(toolBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo.Write(t, "dev_temp/exdevai.local.toml", "[verify.localtest]\nprepend_path = [\"dev_temp/local_bin\"]\n")
+	code, out, errOut := run("verify", "localtest")
+	if code != 0 || errOut != "" || !strings.Contains(out, "prepend_path=1, local=dev_temp/exdevai.local.toml") {
+		t.Fatalf("verify 叠加 dev_temp/exdevai.local.toml 失败: (%d, %q, %q)", code, out, errOut)
+	}
+	if strings.Contains(out, "local_bin") {
+		t.Errorf("verify 输出不应泄露本机路径: %q", out)
 	}
 }
 

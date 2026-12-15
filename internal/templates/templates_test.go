@@ -624,3 +624,101 @@ func TestInitInvalidPresets(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncNeverTouchesProjectOwnedFiles(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	// 初始化完整脚手架，并写上项目定制的 exdevai.toml / AGENTS.md / spec/README.md
+	runInit(t, repo.Root, InitOptions{Hooks: true, Skill: true, Agents: true, Spec: true})
+	const customTOML = "[guards]\nrules = [\"rust-no-unwrap\"]\n"
+	const customAgents = "# 项目定制宪法\n"
+	const customSpec = "# 项目定制规格\n"
+	for rel, content := range map[string]string{
+		"exdevai.toml":          customTOML,
+		AgentsFile:              customAgents,
+		SpecRel:                 customSpec,
+		SkillRel:                "# 旧版 Skill\n",
+		".githooks/pre-commit":  "#!/bin/sh\n# old\n",
+		"handoffs/TEMPLATE.md":  "old template\n",
+		"handoffs/README.md":    "old readme\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo.Root, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1) 裸 exdevai sync：自动刷新所有已存在的托管文件，绝不碰 exdevai.toml / AGENTS.md / spec/
+	var out bytes.Buffer
+	if err := Sync(repo.Root, SyncOptions{}, &out); err != nil {
+		t.Fatalf("Sync 失败: %v\n%s", err, out.String())
+	}
+	got := out.String()
+	for _, rel := range []string{"handoffs/README.md", "handoffs/TEMPLATE.md", SkillRel, ".githooks/pre-commit"} {
+		if !strings.Contains(got, "[OK] 已同步: "+rel) {
+			t.Errorf("Sync 应刷新 %s:\n%s", rel, got)
+		}
+	}
+	if !strings.Contains(got, "[INFO] 已是最新，跳过: .githooks/pre-push") {
+		t.Errorf("未漂移的 pre-push 应跳过:\n%s", got)
+	}
+	for rel, want := range map[string]string{
+		"exdevai.toml": customTOML,
+		AgentsFile:     customAgents,
+		SpecRel:        customSpec,
+	} {
+		if b, _ := os.ReadFile(filepath.Join(repo.Root, filepath.FromSlash(rel))); string(b) != want {
+			t.Errorf("Sync 绝不可改动 %s，实际: %q", rel, b)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(repo.Root, filepath.FromSlash(SkillRel))); !bytes.Equal(b, SkillMD()) {
+		t.Error("Sync 后 SKILL.md 应与内置一致")
+	}
+
+	// 2) 再次运行完全幂等
+	out.Reset()
+	if err := Sync(repo.Root, SyncOptions{}, &out); err != nil {
+		t.Fatalf("二次 Sync 失败: %v", err)
+	}
+	if strings.Contains(out.String(), "[OK] 已同步:") {
+		t.Errorf("全部已是最新时不应再改写文件:\n%s", out.String())
+	}
+
+	// 3) 空目录裸 sync 提示；显式 --all --activate-hooks 补齐并激活钩子
+	emptyRepo := gitutiltest.NewRepo(t)
+	out.Reset()
+	if err := Sync(emptyRepo.Root, SyncOptions{}, &out); err != nil || !strings.Contains(out.String(), "未检测到已安装的托管脚手架") {
+		t.Fatalf("空仓库裸 Sync = (%v, %q)", err, out.String())
+	}
+	out.Reset()
+	if err := Sync(emptyRepo.Root, SyncOptions{All: true, ActivateHooks: true}, &out); err != nil {
+		t.Fatalf("Sync --all --activate-hooks 失败: %v\n%s", err, out.String())
+	}
+	if hp := emptyRepo.Git(t, "config", "--get", "core.hooksPath"); hp != ".githooks" {
+		t.Errorf("core.hooksPath = %q", hp)
+	}
+	if _, err := os.Stat(filepath.Join(emptyRepo.Root, "exdevai.toml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Sync 不应创建 exdevai.toml: %v", err)
+	}
+}
+
+func TestInitSelectiveForcePreservesExistingTOML(t *testing.T) {
+	root := t.TempDir()
+	runInit(t, root, InitOptions{Hooks: true, Skill: true})
+	const customTOML = "[guards]\nrules = [\"rust-no-unwrap\"]\n"
+	if err := os.WriteFile(filepath.Join(root, "exdevai.toml"), []byte(customTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(SkillRel)), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 带选择性标志且未指定 --preset 的 --force 保护已有 exdevai.toml，仅刷新所选脚手架
+	got := runInit(t, root, InitOptions{Hooks: true, Skill: true, Force: true})
+	if !strings.Contains(got, "[INFO] 已保留现有配置: exdevai.toml") || !strings.Contains(got, "exdevai sync") {
+		t.Errorf("应提示保留现有 exdevai.toml 并引导 exdevai sync:\n%s", got)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "exdevai.toml")); string(b) != customTOML {
+		t.Errorf("选择性 --force 不应覆盖已有 exdevai.toml，实际: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(SkillRel))); !bytes.Equal(b, SkillMD()) {
+		t.Error("SKILL.md 应已被覆盖刷新")
+	}
+}

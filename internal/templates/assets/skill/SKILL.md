@@ -12,10 +12,11 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 | 时机 | 命令 | 用途 |
 |---|---|---|
 | 开工 / 升级 | `exdevai upgrade` | 检查最新 GitHub Release 并自动升级预编译二进制、全局 Skill 与共享经验卡（日常命令亦内置 6h 自动无感升级） |
-| 接手任务 | `exdevai handoff status` | 看清活跃工单的 id、状态与写锁 `writable_paths` |
+| 刷新脚手架 | `exdevai sync` | 安全刷新 `.githooks/*`、项目级 Skill 与工单模板，绝不改动 `exdevai.toml` / `AGENTS.md` / `spec/` |
+| 接手任务 | `exdevai handoff status` | 看清活跃工单的 id、状态、`depends_on` 就绪度（`READY`/`WAIT`）与写锁 `writable_paths` |
 | 动手前 / 改动后 | `exdevai scope` | 校验改动集合全部落在工单写锁内（越界返回 1） |
 | 提交前 | `exdevai check` | 工单格式、写锁不相交、`AGENTS.md` 上限、`dev_temp` 守卫与已勾选的 `guards.rules` |
-| 交付前 | `exdevai verify <target>` | 执行 `exdevai.toml` 中该门禁步骤，退出码原样透传 |
+| 交付前 | `exdevai verify <target>` | 执行 `exdevai.toml` 中该门禁步骤（自动叠加未入库的 `dev_temp/exdevai.local.toml` 本机 `prepend_path`/`env`），退出码原样透传 |
 | 换机器 | `exdevai skill install` | 重新安装本 Skill |
 
 退出码：`0` 通过；`1` 违规 / 越界 / 门禁失败；`2` 用法或配置错误（`hook agent-guard` 的拦截固定为 2，原因看 stderr）。

@@ -538,3 +538,87 @@ url = "http://127.0.0.1:4873"
 		}
 	}
 }
+
+func TestLoadLocalVerifyOverride(t *testing.T) {
+	root := t.TempDir()
+	baseTOML := `
+[verify.rust]
+timeout = "10m"
+prepend_path = ["./scripts/bin"]
+env = { CARGO_BUILD_JOBS = "4", SHARED = "base" }
+steps = [ { cmd = "cargo test" } ]
+
+[verify.docs]
+steps = [ { cmd = "exdevai check" } ]
+`
+	if err := os.WriteFile(filepath.Join(root, FileName), []byte(baseTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localDir := filepath.Join(root, "dev_temp")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localTOML := `
+[verify]
+prepend_path = ["/global/bin"]
+env = { SHARED = "global", GLOBAL_ONLY = "1" }
+low_priority = true
+
+[verify.rust]
+prepend_path = ["/mingw/bin", "/global/bin"]
+env = { CARGO_BUILD_JOBS = "2", LOCAL_ONLY = "yes" }
+lock = "rust-local"
+lock_timeout = "3m"
+
+[verify.other_branch_target]
+prepend_path = ["/ignored"]
+`
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(LocalFileName)), []byte(localTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load 带本地覆盖失败: %v", err)
+	}
+	rustTgt, ok := cfg.Target("rust")
+	if !ok {
+		t.Fatal("应存在 verify.rust")
+	}
+	if !rustTgt.LocalOverride || !rustTgt.LowPriority || rustTgt.Lock != "rust-local" || rustTgt.LockTimeout != 3*time.Minute || rustTgt.Timeout != 10*time.Minute {
+		t.Errorf("rust 目标合并结果不符: %+v", rustTgt)
+	}
+	// prepend_path 优先级：target-local > global-local > exdevai.toml（去重保留最靠前顺序）
+	wantPrepend := []string{"/mingw/bin", "/global/bin", "./scripts/bin"}
+	if !reflect.DeepEqual(rustTgt.PrependPath, wantPrepend) {
+		t.Errorf("rust PrependPath = %v, 期望 %v", rustTgt.PrependPath, wantPrepend)
+	}
+	if rustTgt.Env["CARGO_BUILD_JOBS"] != "2" || rustTgt.Env["SHARED"] != "global" || rustTgt.Env["GLOBAL_ONLY"] != "1" || rustTgt.Env["LOCAL_ONLY"] != "yes" {
+		t.Errorf("rust Env 合并结果不符: %v", rustTgt.Env)
+	}
+	if wantOrder := []string{"CARGO_BUILD_JOBS", "SHARED", "GLOBAL_ONLY", "LOCAL_ONLY"}; !reflect.DeepEqual(rustTgt.EnvOrder, wantOrder) {
+		t.Errorf("rust EnvOrder = %v, 期望 %v", rustTgt.EnvOrder, wantOrder)
+	}
+	docsTgt, _ := cfg.Target("docs")
+	if !docsTgt.LocalOverride || !docsTgt.LowPriority || !reflect.DeepEqual(docsTgt.PrependPath, []string{"/global/bin"}) || docsTgt.Env["GLOBAL_ONLY"] != "1" {
+		t.Errorf("docs 应继承全局 [verify] 覆盖: %+v", docsTgt)
+	}
+
+	// 安全边界：严禁在 dev_temp/exdevai.local.toml 中覆盖治理节（[guards]、[agents]、[project]、[rules.*]）
+	for name, bad := range map[string]struct {
+		src, want string
+	}{
+		"禁覆盖guards":   {"[guards]\nblock_ai_push = false\n", "仅允许覆盖 [verify] 与 [verify.<target>]"},
+		"禁覆盖agents":   {"[agents]\ncheck_size = false\n", "仅允许覆盖 [verify] 与 [verify.<target>]"},
+		"全局verify禁lock": {"[verify]\nlock = \"x\"\n", "不支持 lock"},
+		"无锁lock_timeout": {"[verify.docs]\nlock_timeout = \"1m\"\n", "仅在同时配置 lock 时有效"},
+		"未知键":         {"[verify.rust]\nsteps = []\n", "未知本机覆盖键"},
+	} {
+		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(LocalFileName)), []byte(bad.src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(root); err == nil || !strings.Contains(err.Error(), LocalFileName) || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("%s: 期望带文件名且含 %q 的错误，实际 %v", name, bad.want, err)
+		}
+	}
+}

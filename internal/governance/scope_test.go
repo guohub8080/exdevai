@@ -285,3 +285,60 @@ func TestScopeUsageErrors(t *testing.T) {
 		t.Error("无法解析的工单应报错")
 	}
 }
+
+// Planner 同批次签发/归档的多张工单落在 base_commit..HEAD 中时，默认 scope 自动忽略非本工单文件；
+// 但工作区修改同级工单、--commits 指定提交含同级工单、或非工单文件（如 TEMPLATE.md）仍必须拦截。
+func TestScopeSiblingTicketsInHistory(t *testing.T) {
+	repo := newSandbox(t)
+	// 1) Planner 在同一个 base 上同时签发 w-001 与 w-002，再一起提交（模拟批次发单）
+	rel1 := writeTicket(t, repo, "w-001", "OPEN", nil, []string{"cmd/**"}, "")
+	rel2 := writeTicket(t, repo, "w-002", "OPEN", nil, []string{"docs/**"}, "")
+	repo.Commit(t, "issue w-001 and w-002", rel1, rel2)
+
+	// 另一次归档提交也进入历史（handoffs/archive/old-001.md）
+	repo.Write(t, "handoffs/archive/old-001.md", "---\nid: old-001\nstatus: CLOSED\nowner: test\nbase_commit: "+repo.HEAD(t)+"\nwritable_paths:\n  - x/**\n---\n\n## 1. ORDER\n\n## 2. RECEIPT\n")
+	repo.Commit(t, "archive old-001", "handoffs/archive/old-001.md")
+
+	// Worker 领取 w-001 并在自己写锁内改动：默认 scope 必须通过，且打印忽略提示
+	patchTicket(t, repo, rel1, "status: OPEN", "status: IN_PROGRESS")
+	repo.Write(t, "cmd/ok.go", "package cmd\n")
+	opts, _, _ := defOpts(repo)
+	ok, err, out := runScope(&opts)
+	if err != nil || !ok {
+		t.Fatalf("批次发单后干净施工默认 scope 应通过: (%v, %v)\n%s", ok, err, out)
+	}
+	if !strings.Contains(out, "[INFO] 已忽略 base_commit..HEAD 中的其他工单记录 (2):") ||
+		!strings.Contains(out, rel2) || !strings.Contains(out, "handoffs/archive/old-001.md") {
+		t.Errorf("应提示已忽略的其他工单记录:\n%s", out)
+	}
+
+	// 2) 但若 Worker 在工作区改动了同级工单 w-002：即使它也出现在 base..HEAD 中，工作区改动仍须严格拦截
+	patchTicket(t, repo, rel2, "status: OPEN", "status: BLOCKED")
+	ok, err, out = runScope(&opts)
+	if err != nil || ok || !strings.Contains(out, "- "+rel2) {
+		t.Fatalf("工作区改动同级工单必须拦截: (%v, %v)\n%s", ok, err, out)
+	}
+	if strings.Contains(out, "已忽略 base_commit..HEAD 中的其他工单记录 (2)") || strings.Contains(out, "其他工单记录 (1): "+rel2) {
+		t.Errorf("已在工作区改动的同级工单不应被报告为已忽略:\n%s", out)
+	}
+	// 还原 w-002
+	patchTicket(t, repo, rel2, "status: BLOCKED", "status: OPEN")
+
+	// 3) 显式 --commits 仍对同级工单严格拦检（审计单次提交是否越界改了别人工单）
+	repo.Commit(t, "worker commits ok", "cmd/ok.go", rel1)
+	patchTicket(t, repo, rel2, "status: OPEN", "status: BLOCKED")
+	badCommit := repo.Commit(t, "worker touches sibling ticket", rel2)
+	opts, _, _ = defOpts(repo)
+	opts.Commits = []string{badCommit}
+	if ok, err, out := runScope(&opts); err != nil || ok || !strings.Contains(out, "- "+rel2) {
+		t.Fatalf("--commits 应严格拦截同级工单改动: (%v, %v)\n%s", ok, err, out)
+	}
+
+	// 4) handoffs/TEMPLATE.md 等非工单文件绝不在豁免之列
+	repo.Write(t, "handoffs/TEMPLATE.md", "modified\n")
+	repo.Commit(t, "touch template", "handoffs/TEMPLATE.md")
+	opts, _, _ = defOpts(repo)
+	if ok, err, out := runScope(&opts); err != nil || ok || !strings.Contains(out, "- handoffs/TEMPLATE.md") {
+		t.Fatalf("handoffs/TEMPLATE.md 不应被豁免: (%v, %v)\n%s", ok, err, out)
+	}
+}

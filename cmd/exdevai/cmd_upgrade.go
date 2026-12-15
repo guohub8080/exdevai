@@ -57,7 +57,7 @@ func shouldAutoUpgrade(rawArgs []string) bool {
 		return false
 	}
 	switch cmd {
-	case "init", "check", "scope", "verify", "handoff", "knowledgebase", "rules":
+	case "init", "sync", "check", "scope", "verify", "handoff", "knowledgebase", "rules":
 		return true
 	case "skill":
 		return len(rest) > 0 && rest[0] == "install"

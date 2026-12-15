@@ -326,6 +326,67 @@ func TestMergeEnv(t *testing.T) {
 	}
 }
 
+func TestPrependPathEnvAndResolveExecutable(t *testing.T) {
+	sep := string(os.PathListSeparator)
+	pathKey := "PATH"
+	if runtime.GOOS == "windows" {
+		pathKey = "Path"
+	}
+	base := []string{"KEEP=1", pathKey + "=/sys/bin"}
+	got := prependPathEnv(base, []string{"/first/bin", "/second/bin"})
+	want := "KEEP=1|" + pathKey + "=/first/bin" + sep + "/second/bin" + sep + "/sys/bin"
+	if strings.Join(got, "|") != want {
+		t.Errorf("prependPathEnv = %q, 期望 %q", strings.Join(got, "|"), want)
+	}
+	if base[1] != pathKey+"=/sys/bin" {
+		t.Error("prependPathEnv 不应修改原切片")
+	}
+	// 无 PATH 时新增 PATH
+	noPath := prependPathEnv([]string{"A=1"}, []string{"/only/bin"})
+	if strings.Join(noPath, "|") != "A=1|PATH=/only/bin" {
+		t.Errorf("无 PATH 时应追加 PATH: %v", noPath)
+	}
+
+	// resolvePrependPaths 支持相对与绝对路径
+	root := t.TempDir()
+	absDir := t.TempDir()
+	resolved := resolvePrependPaths(root, []string{"tools/bin", absDir})
+	if len(resolved) != 2 || resolved[0] != filepath.Join(root, "tools", "bin") || resolved[1] != filepath.Clean(absDir) {
+		t.Errorf("resolvePrependPaths = %v", resolved)
+	}
+
+	// resolveExecutableInDirs 在前置目录中命中可执行脚本，并通过 guardSummary 验证不泄露原始路径
+	binDir := filepath.Join(root, "tools", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toolName := "exdevai-fake-tool"
+	toolFile := filepath.Join(binDir, toolName)
+	content := "#!/bin/sh\necho ok\n"
+	if runtime.GOOS == "windows" {
+		toolFile += ".cmd"
+		content = "@echo ok\r\n"
+	}
+	if err := os.WriteFile(toolFile, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	found, ok := resolveExecutableInDirs(toolName, []string{binDir})
+	matched := found == toolFile || (runtime.GOOS == "windows" && strings.EqualFold(found, toolFile))
+	if !ok || !matched {
+		t.Errorf("resolveExecutableInDirs = (%q, %v), 期望 (%q, true)", found, ok, toolFile)
+	}
+	summary := guardSummary(config.VerifyTarget{
+		PrependPath:   []string{binDir},
+		LocalOverride: true,
+	})
+	if summary != "prepend_path=1, local=dev_temp/exdevai.local.toml" {
+		t.Errorf("guardSummary = %q", summary)
+	}
+	if strings.Contains(summary, binDir) {
+		t.Errorf("guardSummary 不得泄露本机原始路径: %q", summary)
+	}
+}
+
 func TestVerifyEnvAndLowPriority(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("步骤命令按 POSIX shell 语法编写；Windows 优先级与环境变量见 TestMergeEnv")

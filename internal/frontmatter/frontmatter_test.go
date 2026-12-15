@@ -276,6 +276,22 @@ func TestReadTicket(t *testing.T) {
 	if len(tk.Platforms) != 0 || tk.RequiredPlatforms() != nil {
 		t.Errorf("显式空 platforms 应为空且无需矩阵: %+v", tk)
 	}
+	// depends_on 支持列表与标量；UpdateScalar 原地改写 base_commit 保留其余字节
+	depDoc := "\xef\xbb\xbf---\r\nid: t-2\r\nstatus: OPEN\r\nowner: w\r\nbase_commit: 1111111\r\ndepends_on:\r\n  - t-1\r\nwritable_paths:\r\n  - src/**\r\n---\r\n\r\n## 1. ORDER\r\n\r\n## 2. RECEIPT\r\n"
+	tk, err = ReadTicket([]byte(depDoc))
+	if err != nil || !reflect.DeepEqual(tk.DependsOn, []string{"t-1"}) {
+		t.Fatalf("DependsOn 解析不符: (%+v, %v)", tk, err)
+	}
+	updated, err := UpdateScalar([]byte(depDoc), "base_commit", "2222222")
+	if err != nil {
+		t.Fatalf("UpdateScalar 失败: %v", err)
+	}
+	if want := strings.Replace(depDoc, "base_commit: 1111111", "base_commit: 2222222", 1); string(updated) != want {
+		t.Errorf("UpdateScalar 未原样保留其余字节:\n got: %q\nwant: %q", updated, want)
+	}
+	if _, err := UpdateScalar([]byte(depDoc), "missing_key", "x"); err == nil {
+		t.Error("缺少标量键时 UpdateScalar 应报错")
+	}
 }
 
 func TestLoadTicket(t *testing.T) {

@@ -135,6 +135,18 @@ func TestCheckTicketFormat(t *testing.T) {
 	if ok, _ := Check(opts); ok || !strings.Contains(out.String(), `缺少必填键 "owner"`) {
 		t.Errorf("模板缺必填键应失败:\n%s", out.String())
 	}
+	// depends_on 校验：合法通过；自依赖与重复依赖失败
+	repo3 := newSandbox(t)
+	repo3.Write(t, "handoffs/active/t-2.md", "---\nid: t-2\nstatus: OPEN\nowner: test\nbase_commit: "+repo3.HEAD(t)+"\ndepends_on:\n  - t-1\nwritable_paths:\n  - a/**\n---\n\n## 1. ORDER\n\n## 2. RECEIPT\n")
+	opts, out, _ = defOpts(repo3)
+	if ok, _ := Check(opts); !ok {
+		t.Errorf("合法 depends_on 应通过:\n%s", out.String())
+	}
+	repo3.Write(t, "handoffs/active/t-bad.md", "---\nid: t-bad\nstatus: OPEN\nowner: test\nbase_commit: "+repo3.HEAD(t)+"\ndepends_on:\n  - t-bad\n  - t-1\n  - t-1\nwritable_paths:\n  - b/**\n---\n\n## 1. ORDER\n\n## 2. RECEIPT\n")
+	opts, out, _ = defOpts(repo3)
+	if ok, _ := Check(opts); ok || !strings.Contains(out.String(), "depends_on 不能依赖自身 (t-bad)") || !strings.Contains(out.String(), `depends_on 重复依赖 "t-1"`) {
+		t.Errorf("非法 depends_on 应失败:\n%s", out.String())
+	}
 }
 
 func TestCheckMatrix(t *testing.T) {

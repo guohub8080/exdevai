@@ -25,7 +25,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.5.0"
+const Version = "0.5.2"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -38,16 +38,19 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         --skill 随仓写入 .agents/skills/exdevai/SKILL.md，--agents 生成极简 AGENTS.md 骨架，--spec 生成极简 spec/README.md 规格骨架，
         --all 等价于 --hooks --skill --agents --spec（激活钩子仍需显式 --activate-hooks）；
         --preset <go|rust|py|ts|ts-pkg[,...]> 按需组合语言预设（ts 面向 Web/WebView 应用，ts-pkg 面向 TypeScript npm 包并追加 Verdaccio 发包规范与 [verify.pack]；含 ts/ts-pkg 时追加 eslint.config.js；已有 exdevai.toml 不改动，仅提示）
+  sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]
+        安全刷新托管脚手架（.githooks/*、项目级 Skill、handoffs 模板），绝不改动 exdevai.toml / AGENTS.md / spec/；
+        省略目标标志时自动刷新仓库内已存在的托管文件，--all 等价于 --hooks --skill --template
   check [--no-strict-size] [--all-hits]
         执行 5 项机械治理检查（工单格式、验收矩阵、写锁不相交、AGENTS.md 上限、dev_temp 守卫）；
         勾选 guards.rules 后追加第 6 项内置局部硬约束（--all-hits 输出全部命中不截断）
   scope [ticket-path] [--commits sha1,sha2]
         校验改动集合（base..HEAD ∪ 工作区）是否全部落在工单 writable_paths 内
   verify <target> [--dir <subdir>] [-- <cmd> [args...]]
-        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码；
-        传入 -- <cmd...> 时借用该目标的 lock / lock_timeout / low_priority / timeout / env 执行单条临时命令
-  handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] | close <id-or-path>
-        工单状态机：列表 / 签发 / 归档
+        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码（自动叠加未入库的 dev_temp/exdevai.local.toml 本机环境覆盖）；
+        传入 -- <cmd...> 时借用该目标的 lock / lock_timeout / low_priority / timeout / prepend_path / env 执行单条临时命令
+  handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] [--depends a,b] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]
+        工单状态机：列表（含 depends_on 就绪度） / 签发 / 归档 / 刷新 base_commit
   hook pre-commit | pre-push | agent-guard
         硬拦截钩子：暂存区写锁 / 禁止 AI git push / Agent PreToolUse 守卫
   knowledgebase index | search | show | add | inbox | publish | pull
@@ -84,10 +87,11 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
 var commandUsage = map[string]string{
 	"init":    "用法: exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--spec] [--all] [--preset go|rust|py|ts|ts-pkg[,...]] [--force]",
+	"sync":    "用法: exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]",
 	"check":   "用法: exdevai check [--no-strict-size] [--all-hits]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
-	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] | close <id-or-path>",
+	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
 		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>> | " +
@@ -175,6 +179,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch command {
 	case "init":
 		return c.cmdInit(rest)
+	case "sync":
+		return c.cmdSync(rest)
 	case "check":
 		return c.cmdCheck(rest)
 	case "scope":
@@ -384,6 +390,33 @@ func (c *cli) cmdInit(args []string) int {
 	return 0
 }
 
+func (c *cli) cmdSync(args []string) int {
+	values, positional, err := parseOptions(commandUsage["sync"], args, []option{
+		{name: "hooks", boolean: true},
+		{name: "activate-hooks", boolean: true},
+		{name: "skill", boolean: true},
+		{name: "template", boolean: true},
+		{name: "all", boolean: true},
+	})
+	if err != nil {
+		return cliError(c.stderr, err)
+	}
+	if len(positional) > 0 {
+		return cliError(c.stderr, fmt.Errorf("sync 不接受位置参数 %q（%s）", positional[0], commandUsage["sync"]))
+	}
+	opt := templates.SyncOptions{
+		Hooks:         flagOn(values, "hooks") || flagOn(values, "activate-hooks"),
+		ActivateHooks: flagOn(values, "activate-hooks"),
+		Skill:         flagOn(values, "skill"),
+		Template:      flagOn(values, "template"),
+		All:           flagOn(values, "all"),
+	}
+	if err := templates.Sync(c.root, opt, c.stdout); err != nil {
+		return cliError(c.stderr, err)
+	}
+	return 0
+}
+
 func (c *cli) cmdCheck(args []string) int {
 	values, positional, err := parseOptions(commandUsage["check"], args, []option{
 		{name: "no-strict-size", boolean: true},
@@ -489,8 +522,8 @@ func (c *cli) cmdHandoff(args []string) int {
 		}
 		err = handoff.Status(c.root, c.stdout)
 	case "new":
-		usage := "用法: exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>]"
-		values, positional, perr := parseOptions(usage, rest, []option{{name: "owner"}, {name: "platforms"}, {name: "write"}})
+		usage := "用法: exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "owner"}, {name: "platforms"}, {name: "write"}, {name: "depends"}})
 		if perr != nil {
 			return cliError(c.stderr, perr)
 		}
@@ -502,17 +535,35 @@ func (c *cli) cmdHandoff(args []string) int {
 			Owner:     values["owner"],
 			Platforms: handoff.SplitList(values["platforms"]),
 			Write:     handoff.SplitList(values["write"]),
+			Depends:   handoff.SplitList(values["depends"]),
 		}, c.stdout)
 	case "close":
-		usage := "用法: exdevai handoff close <id-or-path>"
-		_, positional, perr := parseOptions(usage, rest, nil)
+		usage := "用法: exdevai handoff close <id-or-path> [--refresh-dependents]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "refresh-dependents", boolean: true}})
 		if perr != nil {
 			return cliError(c.stderr, perr)
 		}
 		if len(positional) != 1 {
 			return cliError(c.stderr, errors.New(usage))
 		}
-		err = handoff.Close(c.root, positional[0], c.stdout)
+		err = handoff.CloseWithOptions(c.root, positional[0], handoff.CloseOptions{
+			RefreshDependents: flagOn(values, "refresh-dependents"),
+		}, c.stdout)
+	case "sync-base":
+		usage := "用法: exdevai handoff sync-base [<id-or-path> | --all]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "all", boolean: true}})
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		all := flagOn(values, "all")
+		if (all && len(positional) > 0) || (!all && len(positional) != 1) {
+			return cliError(c.stderr, errors.New(usage))
+		}
+		ref := ""
+		if len(positional) == 1 {
+			ref = positional[0]
+		}
+		err = handoff.SyncBase(c.root, ref, all, c.stdout)
 	default:
 		return cliError(c.stderr, fmt.Errorf("未知 handoff 子命令 %q（%s）", sub, commandUsage["handoff"]))
 	}

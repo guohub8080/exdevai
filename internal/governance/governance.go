@@ -21,6 +21,7 @@ import (
 
 const (
 	activeDir    = "handoffs/active"
+	archiveDir   = "handoffs/archive"
 	templatePath = "handoffs/TEMPLATE.md"
 	statusEnum   = "DRAFT | OPEN | IN_PROGRESS | BLOCKED | PARTIAL_VERIFIED | READY_FOR_REVIEW | CLOSED"
 )
@@ -306,6 +307,25 @@ func validateTicket(d *ticketDoc) []string {
 	}
 	if !d.isTemplate && d.T.Status == frontmatter.StatusClosed {
 		fails = append(fails, fmt.Sprintf("[FAIL] 工单 %s: handoffs/active/ 下禁止 CLOSED（验收归档请执行 exdevai handoff close %s）", d.Rel, d.T.ID))
+	}
+	if !d.isTemplate && len(d.T.DependsOn) > 0 {
+		seenDep := map[string]bool{}
+		for _, dep := range d.T.DependsOn {
+			dep = strings.TrimSpace(dep)
+			if dep == "" {
+				fails = append(fails, fmt.Sprintf("[FAIL] 工单 %s: depends_on 包含空项", d.Rel))
+				continue
+			}
+			if dep == d.T.ID {
+				fails = append(fails, fmt.Sprintf("[FAIL] 工单 %s: depends_on 不能依赖自身 (%s)", d.Rel, dep))
+				continue
+			}
+			if seenDep[dep] {
+				fails = append(fails, fmt.Sprintf("[FAIL] 工单 %s: depends_on 重复依赖 %q", d.Rel, dep))
+				continue
+			}
+			seenDep[dep] = true
+		}
 	}
 	if !d.T.HasHeading("ORDER") {
 		fails = append(fails, fmt.Sprintf(`[FAIL] 工单 %s: 正文缺少 "## 1. ORDER" 标题`, d.Rel))

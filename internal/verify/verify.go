@@ -128,7 +128,7 @@ func runWithContext(ctx context.Context, root string, cfg *config.Config, target
 	return 0, nil
 }
 
-// guardSummary 拼接本 target 启用的资源保护摘要（env 仅打印键名、不回显值）。
+// guardSummary 拼接本 target 启用的资源保护摘要（env 仅打印键名、不回显值；prepend_path 仅打印条数、不回显本机路径）。
 func guardSummary(t config.VerifyTarget) string {
 	var parts []string
 	if t.Lock != "" {
@@ -145,6 +145,12 @@ func guardSummary(t config.VerifyTarget) string {
 	}
 	if len(t.EnvOrder) > 0 {
 		parts = append(parts, "env=["+strings.Join(t.EnvOrder, ", ")+"]")
+	}
+	if len(t.PrependPath) > 0 {
+		parts = append(parts, fmt.Sprintf("prepend_path=%d", len(t.PrependPath)))
+	}
+	if t.LocalOverride {
+		parts = append(parts, "local="+config.LocalFileName)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -202,15 +208,27 @@ func runStep(ctx context.Context, step execStep, root string, target config.Veri
 	if err != nil {
 		return stepResult{}, err
 	}
+	prependDirs := resolvePrependPaths(root, target.PrependPath)
 	var cmd *exec.Cmd
 	if len(step.argv) > 0 {
-		cmd = exec.Command(step.argv[0], step.argv[1:]...)
+		exe := step.argv[0]
+		if found, ok := resolveExecutableInDirs(exe, prependDirs); ok {
+			exe = found
+		}
+		cmd = exec.Command(exe, step.argv[1:]...)
 	} else {
-		cmd = buildCommand(step.cmdLine)
+		cmd = buildCommandWithDirs(step.cmdLine, prependDirs)
 	}
 	cmd.Dir = dir
-	if len(target.EnvOrder) > 0 {
-		cmd.Env = mergeEnv(os.Environ(), target.Env, target.EnvOrder)
+	if len(target.EnvOrder) > 0 || len(prependDirs) > 0 {
+		env := os.Environ()
+		if len(target.EnvOrder) > 0 {
+			env = mergeEnv(env, target.Env, target.EnvOrder)
+		}
+		if len(prependDirs) > 0 {
+			env = prependPathEnv(env, prependDirs)
+		}
+		cmd.Env = env
 	}
 	configureProcess(cmd, target.LowPriority)
 	cmd.Stdout = os.Stdout // 直接继承，不经管道、不缓冲
@@ -307,13 +325,147 @@ func stepDir(root, dir string) (string, error) {
 	return p, nil
 }
 
+// resolvePrependPaths 将相对路径按仓库根解析为绝对目录路径。
+func resolvePrependPaths(root string, dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(dirs))
+	for _, raw := range dirs {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		native := filepath.FromSlash(p)
+		if !filepath.IsAbs(native) {
+			native = filepath.Join(root, native)
+		} else {
+			native = filepath.Clean(native)
+		}
+		out = append(out, native)
+	}
+	return out
+}
+
+// prependPathEnv 返回把 dirs 前置到 PATH 后的环境变量切片（不修改原切片；Windows 大小写不敏感匹配 PATH）。
+func prependPathEnv(base []string, dirs []string) []string {
+	if len(dirs) == 0 {
+		return append([]string(nil), base...)
+	}
+	sep := string(os.PathListSeparator)
+	prefix := strings.Join(dirs, sep)
+	out := make([]string, 0, len(base)+1)
+	found := false
+	for _, entry := range base {
+		k, v, hasEq := strings.Cut(entry, "=")
+		isPath := k == "PATH"
+		if runtime.GOOS == "windows" {
+			isPath = strings.EqualFold(k, "PATH")
+		}
+		if hasEq && isPath && !found {
+			if v == "" {
+				out = append(out, k+"="+prefix)
+			} else {
+				out = append(out, k+"="+prefix+sep+v)
+			}
+			found = true
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !found {
+		out = append(out, "PATH="+prefix)
+	}
+	return out
+}
+
+// resolveExecutableInDirs 在前置 PATH 目录中优先查找裸命令名对应的可执行文件。
+func resolveExecutableInDirs(name string, dirs []string) (string, bool) {
+	if len(dirs) == 0 || name == "" || strings.ContainsAny(name, `/\`) {
+		return "", false
+	}
+	if runtime.GOOS == "windows" {
+		exts := windowsPathExts()
+		hasExt := filepath.Ext(name) != ""
+		for _, dir := range dirs {
+			if hasExt {
+				cand := filepath.Join(dir, name)
+				if isRegularFile(cand) {
+					return cand, true
+				}
+			}
+			for _, ext := range exts {
+				cand := filepath.Join(dir, name+ext)
+				if isRegularFile(cand) {
+					return cand, true
+				}
+			}
+		}
+		return "", false
+	}
+	for _, dir := range dirs {
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+func windowsPathExts() []string {
+	raw := os.Getenv("PATHEXT")
+	if strings.TrimSpace(raw) == "" {
+		raw = ".COM;.EXE;.BAT;.CMD"
+	}
+	var exts []string
+	for _, e := range strings.Split(raw, ";") {
+		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			exts = append(exts, e)
+		}
+	}
+	return exts
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+var windowsCmdBuiltins = map[string]bool{
+	"assoc": true, "call": true, "cd": true, "chdir": true, "cls": true,
+	"copy": true, "date": true, "del": true, "dir": true, "echo": true,
+	"erase": true, "exit": true, "for": true, "ftype": true, "if": true,
+	"md": true, "mkdir": true, "mklink": true, "move": true, "popd": true,
+	"pushd": true, "rd": true, "rem": true, "ren": true, "rename": true,
+	"rmdir": true, "set": true, "start": true, "time": true, "title": true,
+	"type": true, "ver": true, "vol": true,
+}
+
+func isWindowsCmdBuiltin(name string) bool {
+	return windowsCmdBuiltins[strings.ToLower(strings.TrimSpace(name))]
+}
+
 // buildCommand 构造步骤进程：macOS/Linux 经 `sh -c`；
-// Windows 对不含 shell 元字符的常规命令直接按参数启动，否则经 `cmd /C`。
+// Windows 对不含 shell 元字符的常规命令直接按参数启动（未命中可执行文件且属 cmd 内建命令时回落 `cmd /C`），否则经 `cmd /C`。
 func buildCommand(cmdline string) *exec.Cmd {
+	return buildCommandWithDirs(cmdline, nil)
+}
+
+func buildCommandWithDirs(cmdline string, prependDirs []string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		if !strings.ContainsAny(cmdline, "\n&|<>()^%!") {
 			if args := splitWindowsArgs(cmdline); len(args) > 0 {
-				return exec.Command(args[0], args[1:]...)
+				if found, ok := resolveExecutableInDirs(args[0], prependDirs); ok {
+					return exec.Command(found, args[1:]...)
+				}
+				cmd := exec.Command(args[0], args[1:]...)
+				if cmd.Err != nil && errors.Is(cmd.Err, exec.ErrNotFound) && isWindowsCmdBuiltin(args[0]) {
+					return exec.Command("cmd", "/C", cmdline)
+				}
+				return cmd
 			}
 		}
 		return exec.Command("cmd", "/C", cmdline)

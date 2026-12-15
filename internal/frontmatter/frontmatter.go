@@ -304,6 +304,19 @@ func UpdateStatus(data []byte, status Status) ([]byte, error) {
 	return out, nil
 }
 
+// UpdateScalar 把工单文档的指定标量键原地改为目标值，其余字节保持不变。
+func UpdateScalar(data []byte, key, value string) ([]byte, error) {
+	m, err := Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	out, ok := m.SetScalar(key, value)
+	if !ok {
+		return nil, fmt.Errorf("frontmatter 缺少标量键 %s，无法更新", key)
+	}
+	return out, nil
+}
+
 // Ticket 是带类型的工单视图。
 type Ticket struct {
 	Path          string // 读取时的文件路径
@@ -311,12 +324,13 @@ type Ticket struct {
 	Status        Status
 	Owner         string
 	BaseCommit    string
+	DependsOn     []string // 可选前置依赖工单 id 列表
 	Platforms     []string // 缺省 ["any"]；显式为空时为空切片
 	WritablePaths []string
 	Meta          *Meta
 }
 
-// RequiredKeys 是必填键（platforms_required 可选）。
+// RequiredKeys 是必填键（platforms_required、depends_on 可选）。
 var RequiredKeys = []string{"id", "status", "owner", "base_commit", "writable_paths"}
 
 // ReadTicket 从文档字节构建工单视图（只做语法解析，不做必填校验）。
@@ -332,6 +346,7 @@ func ReadTicket(data []byte) (*Ticket, error) {
 		t.Status = Status(s)
 	}
 	t.BaseCommit, _ = m.Get("base_commit")
+	t.DependsOn = m.ListOrScalar("depends_on")
 	t.Platforms = platformsOf(m)
 	t.WritablePaths = m.ListOrScalar("writable_paths")
 	return t, nil

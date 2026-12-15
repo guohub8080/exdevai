@@ -65,11 +65,12 @@ rules_exclude = []               # 可选 POSIX glob 数组：文件扫描类内
 # url = "http://127.0.0.1:4873"  # 仅 ts-pkg-verdaccio-probe 支持，自定义本地 Verdaccio 地址
 
 [verify.<target>]                # 可定义任意多个目标，如 [verify.docs]、[verify.go]、[verify.rust]、[verify.gpu]
-# 以下五项资源保护全部可选，不写零开销、不绑死：
+# 以下六项资源与环境配置全部可选，不写零开销、不绑死：
 # lock = "rust-build"            # 跨进程内核互斥锁（~/.exdevai/locks/<name>.lock，崩溃自动释放）
 # lock_timeout = "5m"            # 等锁超时（仅在配置 lock 时有效；超时退出码 124）
 # low_priority = true            # 低优先级调度（Unix PRIO_PGRP +10 / Windows BELOW_NORMAL），防桌面与 GPU 卡死
 # timeout = "10m"                # 单步默认超时（超时杀整棵子进程树并返回 exit 124）
+# prepend_path = ["./scripts/bin"] # 可选前置加入 PATH 的目录列表（按顺序前置；机器私有路径建议写进未入库的 dev_temp/exdevai.local.toml）
 # env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
 steps = [
   { cmd = "go vet ./...", dir = "" },          # dir 省略或 "" 表示仓库根；相对路径基于仓库根
@@ -109,6 +110,11 @@ steps = [
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents --spec`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
 - 传入 `--preset <go|rust|py|ts|ts-pkg[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；其中 `ts` 面向 Web / WebView / 前端应用，`ts-pkg` 仅面向发布的 TypeScript npm 包（在 `ts` 基础上追加 `ts-pkg-verdaccio` 与 `[verify.pack]`，不可与 `ts` 同时指定）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（含 `ts` 或 `ts-pkg` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复、重叠或含空项的预设报错 `exit 2` 且不写入文件。
 
+### 1.5 `exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]`
+- 专为老仓库升级 `exdevai` 后的脚手架刷新设计：只同步托管文件（`.githooks/*`、`.agents/skills/exdevai/SKILL.md`、`handoffs/TEMPLATE.md`、`handoffs/README.md`），**绝不改动** `exdevai.toml`、`AGENTS.md`、`spec/`、`.gitignore` 与活跃工单；内容与权限均已是最新时跳过。
+- 省略全部目标标志时，仅自动刷新仓库内已存在的托管文件；传 `--all` 等价于 `--hooks --skill --template`（激活钩子仍需显式 `--activate-hooks`）。
+- 同步保护：`exdevai init --force` 若搭配选择性标志（`--hooks`/`--skill`/`--agents`/`--spec`）且未指定 `--preset`，保留已有 `exdevai.toml` 不覆盖并提示改用 `exdevai sync`。
+
 ### 2. `exdevai check [--no-strict-size] [--all-hits]`
 依次执行 **5 项基础检查**（当 `guards.rules` 非空时追加第 **6 项**内置局部硬约束；任一项失败汇总输出全部 `[FAIL]` 后返回 `exit 1`）：
 1. **工单格式与状态检查**：
@@ -144,10 +150,10 @@ steps = [
 - 读取工单 `base_commit` 与 `writable_paths`（全部按 POSIX `/` 编译 glob）：
   - 未传 `--commits`：改动集合 = `git diff --name-only -z --no-renames <base_commit>..HEAD` ∪ `git status --porcelain=v1 -z -uall`（重命名/复制记录两侧路径均纳入）；
   - 传入 `--commits`：逐个验证 commit 存在后用 `git diff-tree --no-commit-id --name-only -r -m --root -z <sha>` 汇总 ∪ `git status --porcelain=v1 -z -uall`。
-- 仅放行被选中的工单文件自身（统一 POSIX 相对路径比对；同分支其他工单须在独立分支或先于本单 `base_commit` 入库，否则使用 `--commits`），其余任何路径不匹配 `writable_paths` 则打印全部越界路径并返回 `1`。
+- 仅放行被选中的工单文件自身（统一 POSIX 相对路径比对）；默认 `base_commit..HEAD` 模式下，来自历史提交的其他工单文件（`handoffs/active/*.md`、`handoffs/archive/*.md`）自动忽略并打 `[INFO]` 提示，避免 Planner 同批次签发或归档工单造成基线误报（工作区改动与显式 `--commits` 仍严格拦检非本单文件），其余任何路径不匹配 `writable_paths` 则打印全部越界路径并返回 `1`。
 
 ### 4. `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]`
-- 从 `exdevai.toml` 读取 `[verify.<target>]`（含可选资源保护字段 `lock`、`lock_timeout`、`low_priority`、`timeout`、`env`；`lock_timeout` 未配 `lock` 按配置错误 `exit 2`）与 `steps`；未定义该 target 时列出可用 targets 并返回 `2`。
+- 从 `exdevai.toml` 读取 `[verify.<target>]`（含可选字段 `lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`；`lock_timeout` 未配 `lock` 按配置错误 `exit 2`）与 `steps`，并在仓库内存在 `dev_temp/exdevai.local.toml`（已被 `.gitignore` 忽略、不入库）时自动叠加本机 `[verify]` / `[verify.<target>]` 环境覆盖（禁止在本地覆盖文件里修改 `[guards]` / `[agents]` 等治理节）；未定义该 target 时列出可用 targets 并返回 `2`。
 - 传入 `-- <cmd> [args...]` 时：复用该 target 的全部资源保护，在 `--dir`（缺省为仓库根；未传 `--` 时使用 `--dir` 报 `exit 2`）直接以参数数组执行单条临时命令（不经 shell 二次拆词；全局 `--root` 与 `-h`/`--help` 在 `--` 处停止扫描，避免误吞子命令选项）。
 - 首行固定打印跨平台环境印章：`[env] os=<runtime.GOOS>/<runtime.GOARCH> git=<short-sha>`；若启用了任一资源保护项，次行打印 `[INFO] 资源保护: ...`（`env` 仅打印键名不回显值）。
 - 若配置了 `lock`：通过内核级文件锁（Unix `flock` / Windows `LockFileEx`，路径 `EXDEVAI_LOCKS_DIR` 或 `~/.exdevai/locks/<name>.lock`，进程崩溃由 OS 自动释放）跨会话排他排队，被占用时打印持锁者信息并可中断轮询等待；触发 `lock_timeout` 返回 **`124`**，被中断信号打断返回 **`1`**。
@@ -160,10 +166,11 @@ steps = [
   - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
 - 诚实边界：`verify` 无法在驱动层硬切 GPU 算力百分比或控制内存 OOM，也无法接管绕过 `verify` 的裸命令或 IDE 后台语言服务器（如 `rust-analyzer`），这类宿主配置由 `SKILL.md` 指引 AI 结合 `knowledgebase` 提示用户按需设置。
 
-### 5. `exdevai handoff <status|new|close>`
-- `exdevai handoff status`：表格打印 `handoffs/active/*.md` 的 `id | status | owner | platforms | writable_paths`；为空时打印 `[INFO] 无活跃工单`。
-- `exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>]`：基于内置模板在 `handoffs/active/<id>.md` 生成新工单（自动填入当前 `HEAD` 短 SHA 为 `base_commit`，`status: OPEN`）；若已存在返回 `2`。
-- `exdevai handoff close <id-or-path>`：校验工单存在于 `handoffs/active/`，将 frontmatter 的 `status` 改为 `CLOSED`，移动到 `handoffs/archive/<basename>`（保留全部 ORDER 与 RECEIPT 正文）。
+### 5. `exdevai handoff <status|new|close|sync-base>`
+- `exdevai handoff status`：表格打印 `handoffs/active/*.md` 的 `id | status | owner | platforms | writable_paths`（若任一活跃工单声明了 `depends_on`，追加 `depends_on` 列展示 `READY (...)` / `WAIT (...)` 就绪度）；为空时打印 `[INFO] 无活跃工单`。
+- `exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>]`：基于内置模板在 `handoffs/active/<id>.md` 生成新工单（自动填入当前 `HEAD` 短 SHA 为 `base_commit`，`status: OPEN`，可选写入 `depends_on`）；若已存在返回 `2`。
+- `exdevai handoff close <id-or-path> [--refresh-dependents]`：校验工单存在于 `handoffs/active/`，将 frontmatter 的 `status` 改为 `CLOSED`，移动到 `handoffs/archive/<basename>`（保留全部 ORDER 与 RECEIPT 正文）；传入 `--refresh-dependents` 时同步把依赖本单的 `OPEN`/`DRAFT` 下游工单 `base_commit` 刷新为当前 `HEAD`（未传时若有下游待开工工单则打印 `[INFO]` 提示）。
+- `exdevai handoff sync-base [<id-or-path> | --all]`：将指定活跃工单（或 `--all` 时全部 `OPEN`/`DRAFT` 活跃工单）的 `base_commit` 原地刷新为当前 `HEAD` 短 SHA，其余字节逐字节保留。
 
 ### 6. `exdevai hook <pre-commit|pre-push|agent-guard>`
 - `hook pre-commit`：

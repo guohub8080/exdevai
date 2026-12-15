@@ -23,8 +23,12 @@ import (
 	"github.com/guohub8080/exdevai/internal/rules"
 )
 
-// FileName 是配置文件在仓库根下的固定文件名。
-const FileName = "exdevai.toml"
+const (
+	// FileName 是配置文件在仓库根下的固定文件名。
+	FileName = "exdevai.toml"
+	// LocalFileName 是仅存于本机、随 dev_temp/ 被 git 忽略的 verify 环境覆盖文件路径。
+	LocalFileName = "dev_temp/exdevai.local.toml"
+)
 
 // Project 声明本项目的自选规范标签（软约束显式声明，便于跨仓 AI 与人一眼识别）。
 type Project struct {
@@ -100,14 +104,16 @@ func (s Step) MatchesOS(goos string) bool {
 
 // VerifyTarget 是一个具名门禁目标。
 type VerifyTarget struct {
-	Name        string
-	Lock        string            // 可选跨进程资源互斥锁名（存 ~/.exdevai/locks/<name>.lock）
-	LockTimeout time.Duration     // 可选等锁超时（<=0 表示不限时；仅在配置 lock 时有效）
-	LowPriority bool              // 可选低优先级运行子进程，防止桌面 UI / GPU 卡死
-	Timeout     time.Duration     // 可选单步默认超时（<=0 表示不限时）
-	Env         map[string]string // 可选额外注入环境变量（覆盖同名继承变量）
-	EnvOrder    []string          // 保留 env 键定义顺序
-	Steps       []Step
+	Name          string
+	Lock          string            // 可选跨进程资源互斥锁名（存 ~/.exdevai/locks/<name>.lock）
+	LockTimeout   time.Duration     // 可选等锁超时（<=0 表示不限时；仅在配置 lock 时有效）
+	LowPriority   bool              // 可选低优先级运行子进程，防止桌面 UI / GPU 卡死
+	Timeout       time.Duration     // 可选单步默认超时（<=0 表示不限时）
+	PrependPath   []string          // 可选前置加入 PATH 的目录列表（按声明顺序前置）
+	Env           map[string]string // 可选额外注入环境变量（覆盖同名继承变量）
+	EnvOrder      []string          // 保留 env 键定义顺序
+	LocalOverride bool              // 是否命中了 dev_temp/exdevai.local.toml 的本机覆盖
+	Steps         []Step
 }
 
 // Config 是 exdevai.toml 的完整模型。
@@ -159,20 +165,34 @@ func (c *Config) TargetNames() []string {
 	return names
 }
 
-// Load 读取仓库根下的 exdevai.toml；文件不存在时返回默认值，语法或语义错误返回带文件名的错误。
+// Load 读取仓库根下的 exdevai.toml，并在存在 dev_temp/exdevai.local.toml 时叠加本机 verify 环境覆盖；
+// exdevai.toml 不存在时返回默认值，语法或语义错误返回带文件名的错误。
 func Load(root string) (*Config, error) {
 	path := filepath.Join(root, FileName)
 	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		cfg := Default()
-		return &cfg, nil
-	}
-	if err != nil {
+	var cfg *Config
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		def := Default()
+		cfg = &def
+	case err != nil:
 		return nil, fmt.Errorf("读取 %s: %w", FileName, err)
+	default:
+		cfg, err = Parse(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", FileName, err)
+		}
 	}
-	cfg, err := Parse(data)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", FileName, err)
+	localPath := filepath.Join(root, filepath.FromSlash(LocalFileName))
+	localData, lerr := os.ReadFile(localPath)
+	if errors.Is(lerr, fs.ErrNotExist) {
+		return cfg, nil
+	}
+	if lerr != nil {
+		return nil, fmt.Errorf("读取 %s: %w", LocalFileName, lerr)
+	}
+	if err := ApplyLocalOverride(cfg, localData); err != nil {
+		return nil, fmt.Errorf("%s: %w", LocalFileName, err)
 	}
 	return cfg, nil
 }
@@ -894,24 +914,21 @@ func (c *Config) mapTarget(name string, t *table) error {
 			if err != nil {
 				return err
 			}
+		case "prepend_path":
+			var err error
+			target.PrependPath, err = stringArray(t, k, fmt.Sprintf("[verify.%s].prepend_path", name))
+			if err != nil {
+				return err
+			}
 		case "env":
-			if !v.is("inline") {
-				return t.errf(k, "[verify.%s].env 期望内联表（如 { KEY = \"VAL\" }），实际为 %s", name, v.describe())
+			envMap, envOrder, err := parseEnvMap(t, k, fmt.Sprintf("[verify.%s].env", name))
+			if err != nil {
+				return err
 			}
-			if len(v.tbl.keys) > 0 {
-				target.Env = make(map[string]string, len(v.tbl.keys))
-				target.EnvOrder = make([]string, 0, len(v.tbl.keys))
-				for _, ek := range v.tbl.keys {
-					ev := v.tbl.vals[ek]
-					if !ev.is("string") {
-						return v.tbl.errf(ek, "[verify.%s].env.%s 期望字符串，实际为 %s", name, ek, ev.describe())
-					}
-					target.Env[ek] = ev.str
-					target.EnvOrder = append(target.EnvOrder, ek)
-				}
-			}
+			target.Env = envMap
+			target.EnvOrder = envOrder
 		default:
-			return t.errf(k, "未知配置键 [verify.%s].%s（支持 steps、lock、lock_timeout、low_priority、timeout、env）", name, k)
+			return t.errf(k, "未知配置键 [verify.%s].%s（支持 steps、lock、lock_timeout、low_priority、timeout、prepend_path、env）", name, k)
 		}
 	}
 	if target.LockTimeout > 0 && target.Lock == "" {
@@ -919,6 +936,27 @@ func (c *Config) mapTarget(name string, t *table) error {
 	}
 	c.Targets = append(c.Targets, target)
 	return nil
+}
+
+func parseEnvMap(t *table, key, full string) (map[string]string, []string, error) {
+	v := t.vals[key]
+	if !v.is("inline") {
+		return nil, nil, t.errf(key, "%s 期望内联表（如 { KEY = \"VAL\" }），实际为 %s", full, v.describe())
+	}
+	if len(v.tbl.keys) == 0 {
+		return nil, nil, nil
+	}
+	envMap := make(map[string]string, len(v.tbl.keys))
+	envOrder := make([]string, 0, len(v.tbl.keys))
+	for _, ek := range v.tbl.keys {
+		ev := v.tbl.vals[ek]
+		if !ev.is("string") {
+			return nil, nil, v.tbl.errf(ek, "%s.%s 期望字符串，实际为 %s", full, ek, ev.describe())
+		}
+		envMap[ek] = ev.str
+		envOrder = append(envOrder, ek)
+	}
+	return envMap, envOrder, nil
 }
 
 func parseDuration(t *table, key, full string) (time.Duration, error) {
@@ -1053,4 +1091,164 @@ func (d *document) build() (*Config, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+type localVerifyOverride struct {
+	lock           string
+	hasLock        bool
+	lockTimeout    time.Duration
+	hasLockTimeout bool
+	lowPriority    bool
+	hasLowPriority bool
+	timeout        time.Duration
+	hasTimeout     bool
+	prependPath    []string
+	env            map[string]string
+	envOrder       []string
+}
+
+func parseLocalVerifyTable(section string, allowLock bool, t *table) (localVerifyOverride, error) {
+	var ov localVerifyOverride
+	for _, k := range t.keys {
+		v := t.vals[k]
+		var err error
+		switch k {
+		case "prepend_path":
+			ov.prependPath, err = stringArray(t, k, fmt.Sprintf("[%s].prepend_path", section))
+		case "env":
+			ov.env, ov.envOrder, err = parseEnvMap(t, k, fmt.Sprintf("[%s].env", section))
+		case "low_priority":
+			ov.lowPriority, err = t.boolField(k)
+			ov.hasLowPriority = true
+		case "timeout":
+			ov.timeout, err = parseDuration(t, k, fmt.Sprintf("[%s].timeout", section))
+			ov.hasTimeout = true
+		case "lock":
+			if !allowLock {
+				return ov, t.errf(k, "[%s] 不支持 lock（请放入具体 [verify.<target>] 节）", section)
+			}
+			if !v.is("string") {
+				return ov, t.errf(k, "[%s].lock 期望字符串，实际为 %s", section, v.describe())
+			}
+			if !lockNameRe.MatchString(v.str) {
+				return ov, t.errf(k, "[%s].lock 含非法锁名 %q（须以小写字母或数字开头，仅含小写字母、数字、. _ -，最长 64 字符）", section, v.str)
+			}
+			ov.lock = v.str
+			ov.hasLock = true
+		case "lock_timeout":
+			if !allowLock {
+				return ov, t.errf(k, "[%s] 不支持 lock_timeout（请放入具体 [verify.<target>] 节）", section)
+			}
+			ov.lockTimeout, err = parseDuration(t, k, fmt.Sprintf("[%s].lock_timeout", section))
+			ov.hasLockTimeout = true
+		default:
+			if allowLock {
+				return ov, t.errf(k, "未知本机覆盖键 [%s].%s（支持 prepend_path、env、lock、lock_timeout、low_priority、timeout）", section, k)
+			}
+			return ov, t.errf(k, "未知本机覆盖键 [%s].%s（支持 prepend_path、env、low_priority、timeout）", section, k)
+		}
+		if err != nil {
+			return ov, err
+		}
+	}
+	return ov, nil
+}
+
+// ApplyLocalOverride 解析 dev_temp/exdevai.local.toml 并叠加到 cfg 的门禁目标上。
+// 本机覆盖仅允许 [verify]（全局默认）与 [verify.<target>]（单目标覆盖），严禁覆盖治理规则节。
+func ApplyLocalOverride(cfg *Config, data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("不是合法的 UTF-8 文本")
+	}
+	src := string(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	toks, err := lex(src)
+	if err != nil {
+		return err
+	}
+	doc, err := parseTokens(toks)
+	if err != nil {
+		return err
+	}
+	if k := doc.root.keys; len(k) > 0 {
+		return fmt.Errorf("第 %d 行: 顶层键 %q 不受支持（请放入 [verify] 或 [verify.<target>] 节）", doc.root.vals[k[0]].line, k[0])
+	}
+	var globalOv *localVerifyOverride
+	targetOvs := map[string]localVerifyOverride{}
+	for _, name := range doc.order {
+		head, sub, _ := strings.Cut(name, ".")
+		tbl := doc.sections[name]
+		if head != "verify" {
+			return fmt.Errorf("第 %d 行: %s 仅允许覆盖 [verify] 与 [verify.<target>]，禁止覆盖 [%s]", tbl.line, LocalFileName, name)
+		}
+		if sub == "" {
+			ov, err := parseLocalVerifyTable("verify", false, tbl)
+			if err != nil {
+				return err
+			}
+			globalOv = &ov
+			continue
+		}
+		ov, err := parseLocalVerifyTable(name, true, tbl)
+		if err != nil {
+			return err
+		}
+		targetOvs[sub] = ov
+	}
+	for i := range cfg.Targets {
+		dst := &cfg.Targets[i]
+		if globalOv != nil {
+			applyTargetOverride(dst, *globalOv)
+		}
+		if ov, ok := targetOvs[dst.Name]; ok {
+			applyTargetOverride(dst, ov)
+		}
+		if dst.LockTimeout > 0 && dst.Lock == "" {
+			return fmt.Errorf("[verify.%s].lock_timeout 仅在同时配置 lock 时有效", dst.Name)
+		}
+	}
+	return nil
+}
+
+func applyTargetOverride(dst *VerifyTarget, ov localVerifyOverride) {
+	dst.LocalOverride = true
+	if ov.hasLock {
+		dst.Lock = ov.lock
+	}
+	if ov.hasLockTimeout {
+		dst.LockTimeout = ov.lockTimeout
+	}
+	if ov.hasLowPriority {
+		dst.LowPriority = ov.lowPriority
+	}
+	if ov.hasTimeout {
+		dst.Timeout = ov.timeout
+	}
+	if len(ov.prependPath) > 0 {
+		seen := make(map[string]bool, len(ov.prependPath)+len(dst.PrependPath))
+		merged := make([]string, 0, len(ov.prependPath)+len(dst.PrependPath))
+		for _, p := range ov.prependPath {
+			if !seen[p] {
+				seen[p] = true
+				merged = append(merged, p)
+			}
+		}
+		for _, p := range dst.PrependPath {
+			if !seen[p] {
+				seen[p] = true
+				merged = append(merged, p)
+			}
+		}
+		dst.PrependPath = merged
+	}
+	if len(ov.envOrder) > 0 {
+		if dst.Env == nil {
+			dst.Env = make(map[string]string, len(ov.envOrder))
+		}
+		for _, k := range ov.envOrder {
+			if _, exists := dst.Env[k]; !exists {
+				dst.EnvOrder = append(dst.EnvOrder, k)
+			}
+			dst.Env[k] = ov.env[k]
+		}
+	}
 }

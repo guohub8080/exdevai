@@ -410,6 +410,7 @@ func TestUpgradeCLIAndAutoUpgradeCommandFilter(t *testing.T) {
 		{"check"},
 		{"--root", ".", "handoff", "status"},
 		{"init", "--all"},
+		{"sync"},
 		{"verify", "go"},
 		{"scope"},
 		{"knowledgebase", "index"},
@@ -570,7 +571,7 @@ func TestRepoFreeCommandsRunOutsideGitRepo(t *testing.T) {
 	if code, out, errOut := execCLI("", "skill", "install", "--dir", filepath.Join(cwd, ".claude", "skills", "exdevai")); code != 0 || errOut != "" {
 		t.Errorf("skill install 在仓库外 = (%d, %q, %q)", code, out, errOut)
 	}
-	for _, cmd := range []string{"check", "scope", "verify", "handoff", "init"} {
+	for _, cmd := range []string{"check", "scope", "verify", "handoff", "init", "sync"} {
 		code, _, errOut := execCLI("", cmd)
 		if code != 2 || !strings.Contains(errOut, "当前目录不在 Git 仓库内") {
 			t.Errorf("%s 在仓库外应报 exit 2，实际 (%d, %q)", cmd, code, errOut)
