@@ -181,12 +181,13 @@ steps = [
       - 若 `guards.block_tmp_paths` 开启，采用 fail-closed：除 `cat`/`ls`/`grep`/`find` 等纯读命令外，任何引用 `/tmp` 或 `/private/tmp` 的命令一律拦截 → stderr `[BLOCKED]` + **`exit 2`**；
   - 合法或非拦截工具直接 `exit 0`；stdin 为空或非 JSON 时报错 `exit 2`（防静默放过坏配置）。
 
-### 7. `exdevai knowledgebase <index|search|show|add|inbox|publish>`（严禁简拼）
-- 可在 Git 仓库外运行；采用**内置共享卡（`//go:embed`：`internal/knowledgebase/builtin/*.md`）+ 本机增量覆盖**两层模型。
-- 本机目录优先级：`--dir <path>` > `EXDEVAI_KNOWLEDGEBASE_DIR` > `~/.exdevai/knowledgebase`；正式卡在根目录，待审提案在 `inbox/`；`tags` 仅作语义检索线索，不做机械过滤。
-- 正式区读取（`index` / `search` / `show`，不含 `--inbox`）默认合并内置共享卡与本机目录，同 `id` 时本机覆盖内置；传入 `--local-only` 时仅读取本机目录；`inbox` 视图与 `inbox list|approve|reject` 严格隔离为仅读本机 `inbox/`。
-- `index [--inbox] [--local-only]` 输出 `id | title | tags`；`search <keyword...> [--local-only]` 仅搜正式卡（元数据命中记 2 分、正文记 1 分，得分降序 + id 升序）；`show [--inbox] [--local-only] <id...>` 打印全文；`add` 默认入本机 `inbox/`（新建 id 满足 `^[a-z0-9][a-z0-9_-]{0,63}$`，省略时由标题生成且避开本机双区与内置重名，显式 `--id` 仅查本机重名以允许本机覆盖内置卡）。
+### 7. `exdevai knowledgebase <index|search|show|add|inbox|publish|pull>`（严禁简拼）
+- 可在 Git 仓库外运行；采用**本机个人库 > `pull` 远端共享缓存 > 二进制内置兜底快照（`//go:embed`：`internal/knowledgebase/builtin/*.md`）**三层模型，解耦高频纯文本经验卡同步与低频二进制编译。
+- 目录优先级：本机个人目录 `--dir <path>` > `EXDEVAI_KNOWLEDGEBASE_DIR` > `~/.exdevai/knowledgebase`（正式卡在根目录，待审提案在 `inbox/`）；远端共享缓存目录 `--shared-dir <path>` > `EXDEVAI_SHARED_CACHE_DIR` > `~/.exdevai/shared-knowledgebase`；`tags` 仅作语义检索线索，不做机械过滤。
+- 正式区读取（`index` / `search` / `show`，不含 `--inbox`）：当共享缓存目录含 `.pull.json` 同步标记时，以共享缓存完整接管共享层（使远端增、改、删即时生效，不复活已删内置卡），否则回退到二进制内置快照作离线兜底；再叠加本机个人目录（同 `id` 本机覆盖共享层）；传入 `--local-only` 时仅读取本机个人目录；`inbox` 视图与 `inbox list|approve|reject` 严格隔离为仅读本机 `inbox/`。
+- `index [--inbox] [--local-only] [--shared-dir <path>]` 输出 `id | title | tags`；`search <keyword...> [--local-only] [--shared-dir <path>]` 仅搜正式卡（元数据命中记 2 分、正文记 1 分，得分降序 + id 升序）；`show [--inbox] [--local-only] [--shared-dir <path>] <id...>` 打印全文；`add` 默认入本机 `inbox/`（新建 id 满足 `^[a-z0-9][a-z0-9_-]{0,63}$`，省略时由标题生成且避开本机双区与当前生效共享层重名，显式 `--id` 仅查本机重名以允许本机覆盖共享卡）。
 - `publish [--inbox] [--repo <owner/name>] [--branch <name>] [--pr] [--dry-run] [--dir <path>] <id>`：无需本地克隆 `exdevai` 仓库，先执行本地结构校验与防泄密安检（禁止简拼、密钥/token、本机绝对用户路径；命中阻断返回 `exit 1`），通过后通过 Go 标准库直调 GitHub REST API（凭据优先 `GITHUB_TOKEN` > `GH_TOKEN` > `gh auth token`，目标仓优先 `--repo` > `EXDEVAI_SHARED_REPO` > `guohub8080/exdevai`）将经验卡幂等发布到 `internal/knowledgebase/builtin/<id>.md`（默认直推基分支，`--pr` 走分支 `knowledgebase/<id>` 提 PR，`--dry-run` 仅安检不联网）。
+- `pull [--repo <owner/name>] [--branch <name>] [--shared-dir <path>]`：无需重编二进制或整仓 `git clone`，通过 GitHub REST API 获取远端 `internal/knowledgebase/builtin/*.md` 的 Git blob SHA 清单（公开仓支持免登录访问，携带旧凭据 401 时自动降级匿名重试），与本地共享缓存（及首次同步时的内置快照）按 blob SHA 增量比对——仅下载新增或变更的 `.md` blob、同步清理远端已移除的旧卡并原子写入 `.pull.json`。
 - 回归测试 `TestKnowledgebaseNeverAbbreviated` 机械守卫全仓非测试源码、内置资产（含内置共享卡）与 README 不出现简拼标识符。
 
 ### 8. `exdevai rules list`

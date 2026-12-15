@@ -22,6 +22,7 @@ func isolateHome(t *testing.T) string {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("EXDEVAI_KNOWLEDGEBASE_DIR", "")
+	t.Setenv("EXDEVAI_SHARED_CACHE_DIR", "")
 	return home
 }
 
@@ -350,6 +351,41 @@ func TestKnowledgebasePublishCLI(t *testing.T) {
 	}
 	if code, out, errOut := run("knowledgebase", "publish", "--dry-run", "bad-leak"); code != 1 || !strings.Contains(out, `Users\pop`) || !strings.HasPrefix(errOut, "[FAIL] 安检未通过") {
 		t.Errorf("安检阻断应 exit 1: (%d, %q, %q)", code, out, errOut)
+	}
+
+	// pull 用法错误校验（不触发真实网络）
+	for name, args := range map[string][]string{
+		"pull 多余位置参数": {"knowledgebase", "pull", "extra"},
+		"pull 非法 repo":  {"knowledgebase", "pull", "--repo", "bad"},
+		"pull 非法分支":   {"knowledgebase", "pull", "--branch", "../evil"},
+		"pull 未知选项":   {"knowledgebase", "pull", "--force"},
+	} {
+		code, out, errOut := run(args...)
+		expectUsage(t, name, code, out, errOut, "用法: exdevai knowledgebase pull")
+	}
+
+	// CLI 读取三层切换：共享缓存目录一旦存在 .pull.json，无需重编二进制即可看到新拉取的共享卡，且不复活已移除内置卡
+	sharedCache := filepath.Join(t.TempDir(), "pulled-cache")
+	if err := os.MkdirAll(sharedCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedCache, "fresh-pulled-card.md"),
+		[]byte("---\nid: fresh-pulled-card\ntitle: 纯文本增量拉取的新卡\ntags: [pull, hot-update]\ncreated: 2026-12-15\n---\n\n无需重编二进制即可生效\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedCache, ".pull.json"), []byte(`{"repo":"guohub8080/exdevai","branch":"main","count":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := run("knowledgebase", "index", "--shared-dir", sharedCache); code != 0 || errOut != "" ||
+		!strings.Contains(out, "| fresh-pulled-card | 纯文本增量拉取的新卡 |") || strings.Contains(out, "rust-multi-agent-build-tuning") {
+		t.Errorf("pull 缓存接管后 CLI index 不符: (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, errOut := run("knowledgebase", "show", "--shared-dir", sharedCache, "fresh-pulled-card"); code != 0 || errOut != "" ||
+		!strings.Contains(out, "无需重编二进制即可生效") {
+		t.Errorf("pull 缓存接管后 CLI show 不符: (%d, %q, %q)", code, out, errOut)
+	}
+	if code, out, _ := run("knowledgebase", "index", "--local-only", "--shared-dir", sharedCache); code != 0 || strings.Contains(out, "fresh-pulled-card") {
+		t.Errorf("--local-only 应忽略 pull 共享缓存: (%d, %q)", code, out)
 	}
 }
 

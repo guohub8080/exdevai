@@ -218,7 +218,11 @@ func TestScopeExitCodes(t *testing.T) {
 
 func TestVerifyExitCodes(t *testing.T) {
 	repo := newRepo(t)
-	repo.Write(t, "exdevai.toml", "[verify.ok]\nsteps = [ { cmd = \"echo fine\" } ]\n[verify.bad]\nsteps = [ { cmd = \"echo boom; exit 3\" }, { cmd = \"echo never\" } ]\n")
+	badCmd := "echo boom; exit 3"
+	if runtime.GOOS == "windows" {
+		badCmd = "echo boom & exit /b 3"
+	}
+	repo.Write(t, "exdevai.toml", "[verify.ok]\nsteps = [ { cmd = \"echo fine\" } ]\n[verify.bad]\nsteps = [ { cmd = \""+badCmd+"\" }, { cmd = \"echo never\" } ]\n")
 	run := func(args ...string) (int, string, string) {
 		return execCLI("", append([]string{"--root", repo.Root}, args...)...)
 	}

@@ -32,13 +32,19 @@ func TestFindRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(orig) })
-	// macOS 的 /var 是 /private/var 的符号链接，Getwd 返回解析后的真实路径
+	// macOS 的 /var 是 /private/var 的符号链接；Windows CI 的 TEMP 含 RUNNER~1 8.3 短路径，
+	// 双侧统一 EvalSymlinks 后再比较真实目录。
 	real, err := filepath.EvalSymlinks(repo.Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok, _ := FindRoot("."); !ok || got != real {
-		t.Errorf("相对起点 FindRoot = (%q, %v), 期望 %q", got, ok, real)
+	got, ok, err = FindRoot(".")
+	if err != nil || !ok {
+		t.Fatalf("相对起点 FindRoot = (%q, %v, %v)", got, ok, err)
+	}
+	gotReal, err := filepath.EvalSymlinks(got)
+	if err != nil || gotReal != real {
+		t.Errorf("相对起点 FindRoot = (%q -> %q), 期望 %q (err=%v)", got, gotReal, real, err)
 	}
 	// 不在仓库内
 	if _, ok, err := FindRoot(t.TempDir()); ok || err != nil {
