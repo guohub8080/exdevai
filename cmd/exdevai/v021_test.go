@@ -227,10 +227,10 @@ func TestInitAllThenCheckPassesCLI(t *testing.T) {
 	}
 }
 
-// 帮助文本同步 init 的新选项，版本号为 0.4.3。
+// 帮助文本同步 init 的新选项，版本号为 0.5.0。
 func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
-	if Version != "0.4.3" {
-		t.Errorf("Version = %q, 期望 0.4.3", Version)
+	if Version != "0.5.0" {
+		t.Errorf("Version = %q, 期望 0.5.0", Version)
 	}
 	code, out, errOut := execCLI("", "init", "-h")
 	if code != 0 || errOut != "" {

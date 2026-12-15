@@ -197,10 +197,15 @@ steps = [
 - 可在任意目录运行；内置 ≤60 行 `SKILL.md`（`//go:embed`）；`print` 原样输出，`install [--dir <path>] [--force]` 默认幂等安装至 `~/.agents/skills/exdevai/SKILL.md`。
 - 仓库标准对外路径 `skills/exdevai/SKILL.md`（供 `npx skills add -g guohub8080/exdevai` 全局安装或去掉 `-g` 项目级安装，免交互加 `-y`）必须与 `internal/templates/assets/skill/SKILL.md` 保持逐字节一致，由单元测试机械守卫。
 
+### 10. `exdevai upgrade [--check] [--force] [--repo <owner/name>]` 与 6 小时冷却自动升级
+- 可在任意目录运行；基于 GitHub Releases 预编译包（`exdevai_<ver>_<os>_<arch>.tar.gz|.zip`）与 `checksums.txt`（SHA-256 强制校验）实现纯标准库自检与安全自升级。
+- 跨平台原子替换：Unix 在同目录写临时文件后原子 `Rename`（新 inode 防 macOS Apple Silicon 覆盖写触发签名 `SIGKILL`）；Windows 先将运行中 `.exe` 改名为 `.old` 再落新文件（下次启动自动清理残留 `.old`）；升级成功后联动刷新已安装的全局 `SKILL.md` 并执行 `knowledgebase pull`。
+- 冷却自动升级：执行 `init` / `check` / `scope` / `verify` / `handoff` / `knowledgebase` / `rules` / `skill install` 时，按 `~/.exdevai/version-check.json` 每 6 小时最多静默检查 1 次（发起即刷新时间戳，断网/超时一律静默放行；`hook`、`upgrade`、`version`、`skill print`、CI 环境、`EXDEVAI_NO_AUTO_UPGRADE=1` 与 `go-build` 临时二进制一律豁免）；自动升级后向 `stderr` 打印单行提示并以 `EXDEVAI_NO_AUTO_UPGRADE=1` 无缝转调新二进制执行原参数、透传真实退出码。
+
 ---
 
 ## 五、质量与测试红线
 
 1. **全包单元测试**：所有 `internal/*` 与 `cmd/exdevai` 必须各有完备 `*_test.go`，所有涉及 Git / 知识库 / Skill 安装的测试一律隔离在 `t.TempDir()` 与假 `HOME` 中执行（零污染主仓库与宿主目录）；POSIX 权限位断言与依赖 POSIX shell 语法的步骤测试在 Windows 上显式跳过。
 2. **跨平台必测用例**：Windows 风格 `\` 路径归一化、CRLF 文件字节计数不误报、`*` 不跨 `/` 与 `**/` 零段匹配、多工单写锁重叠判定、`PARTIAL_VERIFIED` vs `READY_FOR_REVIEW` 不同 SHA 拦截、`hook pre-commit` 暂存区越界拦截、`hook agent-guard` JSON 输入拦截与放行。
-3. **CI 与交叉编译验证**：GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-latest` / `macos-latest` / `windows-latest` 三端跑 `go vet`、`go test -count=1 ./...` 与 `exdevai check`（`main` 上无活跃工单故 CI 不跑 `scope`）；本地交付另在 macOS 跑 `GOOS=windows GOARCH=amd64` 与 `GOOS=linux GOARCH=amd64` 交叉编译验证。
+3. **CI 与自动预编译发版**：GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-latest` / `macos-latest` / `windows-latest` 三端跑 `go vet`、`go test -count=1 ./...` 与 `exdevai check`；`.github/workflows/release.yml` 在 `main` 版本号升版（或推 `v*` tag）且门禁通过后自动交叉编译 6 平台预编译包（`darwin`/`linux`/`windows` × `amd64`/`arm64`）与 `checksums.txt` 发布 GitHub Release。

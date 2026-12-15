@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+      - name: Check version and existing release
+        id: check
+        run: |
+          set -eu
+          VERSION=$(sed -n 's/^const Version = "\(.*\)"/\1/p' cmd/exdevai/main.go)
+          if [ -z "$VERSION" ]; then
+            echo "::error::无法从 cmd/exdevai/main.go 解析 Version"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "::error::Git tag ($GITHUB_REF_NAME) 与 main.go Version ($TAG) 不一致"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，跳过构建与发版。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "准备构建并发布 $TAG"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify gates before release
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          go run ./cmd/exdevai check
+      - name: Build multi-platform archives and checksums
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -eu
+          VERSION="${{ steps.check.outputs.version }}"
+          DIST="dev_temp/release_dist"
+          STAGE="dev_temp/release_stage"
+          rm -rf "$DIST" "$STAGE"
+          mkdir -p "$DIST" "$STAGE"
+
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            rm -rf "${STAGE:?}/"*
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="-s -w" -o "$STAGE/exdevai" ./cmd/exdevai
+            chmod 0755 "$STAGE/exdevai"
+            tar -C "$STAGE" -czf "$DIST/exdevai_${VERSION}_${GOOS}_${GOARCH}.tar.gz" exdevai
+          done
+
+          for GOARCH in amd64 arm64; do
+            rm -rf "${STAGE:?}/"*
+            CGO_ENABLED=0 GOOS=windows GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="-s -w" -o "$STAGE/exdevai.exe" ./cmd/exdevai
+            (cd "$STAGE" && zip -q "../../$DIST/exdevai_${VERSION}_windows_${GOARCH}.zip" exdevai.exe)
+          done
+
+          (cd "$DIST" && sha256sum "exdevai_${VERSION}_"* > checksums.txt)
+          cat "$DIST/checksums.txt"
+      - name: Publish GitHub Release
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -eu
+          TAG="${{ steps.check.outputs.tag }}"
+          gh release create "$TAG" dev_temp/release_dist/* \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes
+          rm -rf dev_temp

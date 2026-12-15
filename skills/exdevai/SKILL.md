@@ -11,6 +11,7 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 
 | 时机 | 命令 | 用途 |
 |---|---|---|
+| 开工 / 升级 | `exdevai upgrade` | 检查最新 GitHub Release 并自动升级预编译二进制、全局 Skill 与共享经验卡（日常命令亦内置 6h 自动无感升级） |
 | 接手任务 | `exdevai handoff status` | 看清活跃工单的 id、状态与写锁 `writable_paths` |
 | 动手前 / 改动后 | `exdevai scope` | 校验改动集合全部落在工单写锁内（越界返回 1） |
 | 提交前 | `exdevai check` | 工单格式、写锁不相交、`AGENTS.md` 上限、`dev_temp` 守卫与已勾选的 `guards.rules` |

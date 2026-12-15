@@ -389,6 +389,57 @@ func TestKnowledgebasePublishCLI(t *testing.T) {
 	}
 }
 
+func TestUpgradeCLIAndAutoUpgradeCommandFilter(t *testing.T) {
+	isolateHome(t)
+	// 1) upgrade -h 与用法错误（不触发真实网络）
+	if code, out, errOut := execCLI("", "upgrade", "-h"); code != 0 || errOut != "" || !strings.Contains(out, "--check") || !strings.Contains(out, "--force") {
+		t.Fatalf("upgrade -h = (%d, %q, %q)", code, out, errOut)
+	}
+	for name, args := range map[string][]string{
+		"upgrade 位置参数":   {"upgrade", "extra"},
+		"upgrade 非法 repo": {"upgrade", "--check", "--repo", "invalid"},
+		"upgrade 布尔带值":   {"upgrade", "--check=true"},
+		"upgrade 未知选项":   {"upgrade", "--unknown"},
+	} {
+		code, out, errOut := execCLI("", args...)
+		expectUsage(t, name, code, out, errOut, "用法: exdevai upgrade")
+	}
+
+	// 2) shouldAutoUpgrade 白名单与豁免边界
+	for _, allowed := range [][]string{
+		{"check"},
+		{"--root", ".", "handoff", "status"},
+		{"init", "--all"},
+		{"verify", "go"},
+		{"scope"},
+		{"knowledgebase", "index"},
+		{"rules", "list"},
+		{"skill", "install"},
+	} {
+		if !shouldAutoUpgrade(allowed) {
+			t.Errorf("shouldAutoUpgrade(%v) 应为 true", allowed)
+		}
+	}
+	for _, blocked := range [][]string{
+		{},
+		{"--help"},
+		{"version"},
+		{"-v"},
+		{"upgrade"},
+		{"upgrade", "--check"},
+		{"hook", "pre-commit"},
+		{"hook", "pre-push"},
+		{"hook", "agent-guard"},
+		{"skill", "print"},
+		{"check", "-h"},
+		{"--root"},
+	} {
+		if shouldAutoUpgrade(blocked) {
+			t.Errorf("shouldAutoUpgrade(%v) 应为 false（热路径/只读管道/帮助严禁自动升级）", blocked)
+		}
+	}
+}
+
 func TestRulesListCLI(t *testing.T) {
 	// 不带 --root 且位于仓库之外：只有规则表格，没有仓库相关提示
 	chdirTemp(t)

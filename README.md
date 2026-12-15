@@ -5,8 +5,10 @@
 ## 30 秒上手
 
 ```sh
-# 1. 装二进制（Go 1.23+，仅标准库，离线秒编）
+# 1. 装二进制：直接从 GitHub Releases 下载三端预编译包（无需装 Go），或用 Go 离线秒编
+# Releases: https://github.com/guohub8080/exdevai/releases
 go install github.com/guohub8080/exdevai/cmd/exdevai@latest
+# 装好后日常命令每 6 小时自动静默检查并从 Releases 无感自升级，也可随时手动 exdevai upgrade
 
 # 2. 装 Skill：让 AI 助手认识 exdevai（二选一）
 exdevai skill install                  # 全局：~/.agents/skills/exdevai/SKILL.md
@@ -70,6 +72,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
 | `exdevai knowledgebase index \| search \| show \| add \| inbox \| publish \| pull` | 柔性填坑库（本机个人卡 > `pull` 共享缓存 > 二进制离线快照）：支持目录、检索、阅读、投递、审阅、`publish` 安检上传与 `pull` 纯文本增量同步（无需重编二进制，可在任意目录运行） |
 | `exdevai skill print \| install [--dir <path>] [--force]` | 内置官方 Skill：原样输出 / 安装到 `~/.agents/skills/exdevai` |
+| `exdevai upgrade [--check] [--force] [--repo <owner/name>]` | 从 GitHub Releases 检查并自动下载升级预编译二进制（强校验 `checksums.txt` SHA-256，联动刷新全局 Skill 与 `knowledgebase pull`；日常治理命令亦内置 6 小时冷却自动升级，`hook` 与 CI 豁免） |
 
 ## 内置局部硬约束（按需勾选）
 
@@ -144,6 +147,7 @@ exdevai knowledgebase publish [--inbox] [--dry-run] [--pr] [--repo owner/name] <
 - `EXDEVAI_KNOWLEDGEBASE_DIR=<dir>`：个人填坑库根目录（默认 `~/.exdevai/knowledgebase`）。
 - `EXDEVAI_SHARED_REPO=<owner/name>`：`knowledgebase publish / pull` 默认目标共享仓库（默认 `guohub8080/exdevai`）。
 - `EXDEVAI_SHARED_CACHE_DIR=<dir>`：`knowledgebase pull` 远端共享卡本地缓存目录（默认 `~/.exdevai/shared-knowledgebase`）。
+- `EXDEVAI_NO_AUTO_UPGRADE=1`：禁用常规命令的 6 小时冷却期自动版本检查与无感自升级。
 - `EXDEVAI_LOCKS_DIR=<dir>`：`verify` 跨进程资源锁目录（默认 `~/.exdevai/locks`）。
 
 全局参数 `--root <dir>` 可显式指定仓库根（默认沿当前目录向上查找最近的 `.git`，兼容 git worktree）。

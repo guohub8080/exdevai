@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,11 +20,12 @@ import (
 	"github.com/guohub8080/exdevai/internal/handoff"
 	"github.com/guohub8080/exdevai/internal/hooks"
 	"github.com/guohub8080/exdevai/internal/templates"
+	"github.com/guohub8080/exdevai/internal/upgrade"
 	"github.com/guohub8080/exdevai/internal/verify"
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.4.3"
+const Version = "0.5.0"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -54,6 +56,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         表格打印全部内置局部硬约束（在 exdevai.toml 的 [guards] 用 rules = [...] 按需勾选）
   skill print | install [--dir <path>] [--force]
         内置官方 Skill：原样输出到 stdout / 安装到 ~/.agents/skills/exdevai
+  upgrade [--check] [--force] [--repo <owner/name>]
+        从 GitHub Releases 检查并自动升级预编译二进制（强校验 SHA-256，联动刷新全局 Skill 与共享知识库）
   version
         打印版本信息
 
@@ -74,6 +78,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
                                knowledgebase publish / pull 的目标共享仓库（默认 guohub8080/exdevai）
   EXDEVAI_SHARED_CACHE_DIR=<dir>
                                knowledgebase pull 的远端共享卡缓存目录（默认 ~/.exdevai/shared-knowledgebase）
+  EXDEVAI_NO_AUTO_UPGRADE=1    禁用常规命令的 6 小时冷却自动检查与无感自升级
   EXDEVAI_LOCKS_DIR=<dir>      verify 跨进程资源锁目录（默认 ~/.exdevai/locks）
 `
 
@@ -87,20 +92,29 @@ var commandUsage = map[string]string{
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
 		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>> | " +
 		"publish [--inbox] [--repo <owner/name>] [--branch <name>] [--pr] [--dry-run] <id> | pull [--repo <owner/name>] [--branch <name>]",
-	"rules": "用法: exdevai rules list",
-	"skill": "用法: exdevai skill print | install [--dir <path>] [--force]",
+	"rules":   "用法: exdevai rules list",
+	"skill":   "用法: exdevai skill print | install [--dir <path>] [--force]",
+	"upgrade": "用法: exdevai upgrade [--check] [--force] [--repo <owner/name>]",
 }
 
-// repoFree 是不依赖 Git 仓库根的子命令：knowledgebase 是个人目录、rules list 是静态清单、
-// skill 是内置文件，三者都能在任意目录下运行。
-var repoFree = map[string]bool{"knowledgebase": true, "rules": true, "skill": true}
+// repoFree 是不依赖 Git 仓库根的子命令：knowledgebase / rules / skill / upgrade 都能在任意目录下运行。
+var repoFree = map[string]bool{"knowledgebase": true, "rules": true, "skill": true, "upgrade": true}
 
 func main() {
+	rawArgs := os.Args[1:]
+	if shouldAutoUpgrade(rawArgs) {
+		if ok, exePath := upgrade.MaybeAutoUpgrade(context.Background(), upgrade.AutoOptions{
+			CurrentVersion: Version,
+			ErrOut:         os.Stderr,
+		}); ok {
+			os.Exit(upgrade.ReExec(exePath, rawArgs, os.Stdin, os.Stdout, os.Stderr))
+		}
+	}
 	var stdin io.Reader = os.Stdin
 	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
 		stdin = strings.NewReader("") // 终端下直接运行：没有管道输入，立即按空输入报错而不是挂起
 	}
-	os.Exit(run(os.Args[1:], stdin, os.Stdout, os.Stderr))
+	os.Exit(run(rawArgs, stdin, os.Stdout, os.Stderr))
 }
 
 type cli struct {
@@ -175,6 +189,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return c.cmdRules(rest)
 	case "skill":
 		return c.cmdSkill(rest)
+	case "upgrade":
+		return c.cmdUpgrade(rest)
 	default: // hook
 		return c.cmdHook(rest)
 	}
