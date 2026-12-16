@@ -56,7 +56,9 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 
 钩子从 stdin 读取工具调用 JSON（兼容 `tool_name` / `tool`、`tool_input` / `input` / `arguments` 等字段形态），放行时静默退出 `0`，拦截时向 stderr 打印 `[BLOCKED]` 并退出 `2`：
 
-- **写文件类**（`path`、`file_path`、`Path`、`target_file`、`TargetFile`、apply_patch 补丁）：存在活跃写锁（唯一的 `IN_PROGRESS` 工单，或 `EXDEVAI_TICKET` 指定的工单）时，仓库内的目标路径必须落在其 `writable_paths` 内；只读工具（`Read*`、`Grep`、`Glob`、`LS` 等）不校验。
+- **写文件类**（递归提取 `file_path`、`filepath`、`path`、`Path`、`target_file`、`TargetFile`、`notebook_path`、`destination` 及 `apply_patch` 补丁目标路径）：
+  - 当 `guards.block_tmp_paths` 开启时，路径归一化（展开 `/tmp` ↔ `/private/tmp` 与 `$TMPDIR` 软链前缀，排除仓库内 `dev_temp/`）后命中系统临时目录立即拦截（`exit 2`）；
+  - 当存在活跃写锁（优先级：`EXDEVAI_TICKET` > 当前 `git-dir/exdevai_ticket` 绑定 > 唯一 `IN_PROGRESS` 工单）时，仓库内的目标路径必须落在其 `writable_paths` 内；只读工具（`Read*`、`Grep`、`Glob`、`LS`、`NotebookRead` 等）不校验。
 - **命令执行类**（`command`、`CommandLine`、`cmd`）：`git push` 一律拦截（忽略引号内字面量与注释，`sh -c` / `eval` 递归判断）；除纯读命令（`cat`、`ls`、`grep`、`find` 等）外，任何引用 `/tmp` 或 `/private/tmp` 的命令均拦截——临时文件请放仓库内已忽略的 `dev_temp/`。
 
 ## 子命令速查
@@ -66,9 +68,9 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--spec] [--all] [--preset go\|rust\|py\|ts\|ts-pkg[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--spec` 生成 `spec/README.md` 骨架，`--all` = `--hooks --skill --agents --spec`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts/ts-pkg` 逗号组合（`ts` 面向 Web/WebView 应用，如 `rust,ts`；`ts-pkg` 仅面向 TypeScript npm 包仓并追加 `ts-pkg-verdaccio` 与 `[verify.pack]`；含 `ts`/`ts-pkg` 时追加 `eslint.config.js`） |
 | `exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]` | 升级 `exdevai` 后安全刷新仓库内托管脚手架（`.githooks/*`、项目级 Skill、`handoffs` 模板），**绝不改动** `exdevai.toml` / `AGENTS.md` / `spec/`；省略目标标志时自动刷新已存在的托管文件 |
 | `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
-| `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；省略工单时自动选中唯一的 `IN_PROGRESS` 工单（默认模式下自动忽略来自历史提交的其他工单文件，避免批次发单基线误报） |
+| `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；目标工单解析优先级：显式参数 > `EXDEVAI_TICKET` > 当前 `git-dir/exdevai_ticket` 绑定 > 唯一 `IN_PROGRESS` 工单（默认模式下自动忽略来自历史提交的其他工单文件，避免批次发单基线误报） |
 | `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（自动叠加未入库的 `dev_temp/exdevai.local.toml` 本机 `prepend_path`/`env` 等覆盖；或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
-| `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] [--depends] \| close <id-or-path> [--refresh-dependents] \| sync-base [<id> \| --all]` | 工单状态机：列表（展示 `depends_on` 就绪度 `READY`/`WAIT`）、签发（`base_commit` 取 HEAD，可选声明前置依赖）、归档为 `CLOSED`（可选联动刷新下游 `base_commit`）、一键刷新待开工工单的 `base_commit` |
+| `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] [--depends] \| claim <id-or-path> [--owner] [--worktree [<dir>]] [--branch] [--commit] \| close <id-or-path> [--refresh-dependents] \| sync-base [<id> \| --all]` | 工单状态机：列表（展示 `depends_on` 就绪度 `READY`/`WAIT`）、签发（`base_commit` 取 HEAD，可选声明前置依赖）、认领（校验 `OPEN` 与依赖就绪，可选建 worktree、刷新 `base_commit`、写入 `git-dir/exdevai_ticket` 硬绑定并生成认领提交）、归档为 `CLOSED`（顺带清理匹配的绑定文件，可选联动刷新下游 `base_commit`）、一键刷新待开工工单的 `base_commit` |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
 | `exdevai knowledgebase index \| search \| show \| add \| inbox \| publish \| pull` | 柔性填坑库（本机个人卡 > `pull` 共享缓存 > 二进制离线快照）：支持目录、检索、阅读、投递、审阅、`publish` 安检上传与 `pull` 纯文本增量同步（无需重编二进制，可在任意目录运行） |
@@ -118,6 +120,11 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode", "ts-pkg-verdaccio"]
 | `ts-pkg-no-link` | **TS 包原子规则**：禁 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 提交跨仓 `link:` | `exdevai:allow-ts-pkg-verdaccio`；支持 `[rules.<name>]` |
 | `ts-pkg-verdaccio` | **TS 包静态全集（WebView/Web 应用勿启用）**：一键等价以上 3 条原子规则 | 同上；支持 `[rules.ts-pkg-verdaccio]` 限定目录 |
 | `ts-pkg-verdaccio-probe` | **按项目自选探测**：实测本地 Verdaccio `/-/ping` 与本机 `~/.npmrc` 路由/认证（默认 `http://127.0.0.1:4873`） | `CI=true` / `GITHUB_ACTIONS=true` 自动跳过；`[rules.ts-pkg-verdaccio-probe]` 可改 `url` |
+| `go-path-stdlib` | **禁手拼宿主路径（Go）**：`os.{Open,OpenFile,ReadFile,WriteFile,Create,Stat,Lstat,ReadDir,Mkdir,MkdirAll,Remove,RemoveAll,Chdir}` 与 `filepath.{Walk,WalkDir}` 路径参数禁多段字面量、`+` 斜杠拼接与 `fmt.Sprintf` 含斜杠格式串（改用 `filepath.Join` / `path.Join`） | 外层已是 `filepath.Join` / `path.Join` 自动放行；`exdevai:allow-path`；支持 `[rules.<name>]` |
+| `py-path-stdlib` | **禁手拼宿主路径（Python）**：内建 `open` 与 `os.{listdir,makedirs,mkdir,remove,unlink,stat}` 首参禁 `+ "/"`、`+ "\\"`、`f".../{...}/..."`、`".../...".format(...)` 与 `"%s/%s" % ...`（改用 `pathlib.Path` 或 `os.path.join`） | 仅检查 I/O 首参；`exdevai:allow-path`；支持 `[rules.<name>]` |
+| `rust-path-stdlib` | **禁手拼宿主路径（Rust）**：`fs::{read,read_to_string,write,read_dir,create_dir,create_dir_all,remove_file,remove_dir_all,metadata}` 与 `File::{open,create}` 首参禁 `format!` 含 `/` / `\\` 与 `+ "/"`（改用 `Path::new(...).join(...)` / `PathBuf`） | 仅检查 I/O 首参；`exdevai:allow-path`；支持 `[rules.<name>]` |
+| `ts-path-stdlib` | **禁手拼宿主路径（TS/JS）**：`fs.*` / `fsPromises.*`（`readFile*`、`writeFile*`、`appendFile*`、`readdir*`、`mkdir*`、`rm*`、`unlink*`、`stat*`、`existsSync`、`createReadStream`、`createWriteStream`）首参禁含 `/` / `\\` 的模板字符串拼接与 `+ '/'`（改用 `path.join` / `path.resolve`） | 仅检查 I/O 首参；`exdevai:allow-path`；支持 `[rules.<name>]` |
+| `no-manual-path-concat` | **禁手拼宿主路径聚合规则**：勾选一条等价启用以上 4 条原子规则（`go/py/rust/ts-path-stdlib`） | `exdevai:allow-path`；支持 `[rules.no-manual-path-concat]` 限定目录 |
 
 ## 填坑库 knowledgebase（三层解耦：本机个人 > pull 共享缓存 > 二进制离线兜底）
 
@@ -143,7 +150,7 @@ exdevai knowledgebase publish [--inbox] [--dry-run] [--pr] [--repo owner/name] <
 
 ## 环境变量
 
-- `EXDEVAI_TICKET=<id 或路径>`：写锁指向的工单；存在多张 `IN_PROGRESS` 工单时必须指定。
+- `EXDEVAI_TICKET=<id 或路径>`：写锁指向的工单（优先于当前 worktree 的 `git-dir/exdevai_ticket` 绑定；未绑定且存在多张 `IN_PROGRESS` 工单时必须指定）。
 - `EXDEVAI_ALLOW_PUSH=1`：人类放行 `git push`（`pre-push` 与 `agent-guard` 共用）。
 - `EXDEVAI_KNOWLEDGEBASE_DIR=<dir>`：个人填坑库根目录（默认 `~/.exdevai/knowledgebase`）。
 - `EXDEVAI_SHARED_REPO=<owner/name>`：`knowledgebase publish / pull` 默认目标共享仓库（默认 `guohub8080/exdevai`）。

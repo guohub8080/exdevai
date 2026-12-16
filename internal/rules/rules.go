@@ -112,6 +112,26 @@ var registry = []Rule{
 		Name:        "ts-pkg-verdaccio-probe",
 		Description: "按项目自选的本地 Verdaccio 存活与 ~/.npmrc 路由探测（CI 环境自动跳过；默认 http://127.0.0.1:4873，可在 [rules.ts-pkg-verdaccio-probe] 设 url）",
 	},
+	{
+		Name:        "go-path-stdlib",
+		Description: "Go 文件系统 I/O（os.* / filepath.Walk*）路径参数禁多段字面量、+ 斜杠拼接与 fmt.Sprintf 拼路径，改用 filepath.Join（行内 exdevai:allow-path 豁免）",
+	},
+	{
+		Name:        "py-path-stdlib",
+		Description: "Python 文件系统 I/O（open / os.*）首参禁 + 斜杠、f-string 斜杠插值、.format 与 % 拼路径，改用 pathlib.Path 或 os.path.join（行内 exdevai:allow-path 豁免）",
+	},
+	{
+		Name:        "rust-path-stdlib",
+		Description: "Rust 文件系统 I/O（fs::* / File::*）首参禁 format! 含斜杠与 + 斜杠拼路径，改用 Path::new(...).join(...) / PathBuf（行内 exdevai:allow-path 豁免）",
+	},
+	{
+		Name:        "ts-path-stdlib",
+		Description: "TS/JS 文件系统 I/O（fs.* / fsPromises.*）首参禁含斜杠的模板字符串与 + 拼路径，改用 path.join / path.resolve（行内 exdevai:allow-path 豁免）",
+	},
+	{
+		Name:        "no-manual-path-concat",
+		Description: "禁手拼宿主文件路径聚合规则（等价以上 4 条原子规则：go/py/rust/ts-path-stdlib；行内 exdevai:allow-path 豁免）",
+	},
 }
 
 // All 按固定顺序返回全部内置规则的副本。

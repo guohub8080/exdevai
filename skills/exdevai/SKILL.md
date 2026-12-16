@@ -12,9 +12,10 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 | 时机 | 命令 | 用途 |
 |---|---|---|
 | 开工 / 升级 | `exdevai upgrade` | 检查最新 GitHub Release 并自动升级预编译二进制、全局 Skill 与共享经验卡（日常命令亦内置 6h 自动无感升级） |
-| 刷新脚手架 | `exdevai sync` | 安全刷新 `.githooks/*`、项目级 Skill 与工单模板，绝不改动 `exdevai.toml` / `AGENTS.md` / `spec/` |
-| 接手任务 | `exdevai handoff status` | 看清活跃工单的 id、状态、`depends_on` 就绪度（`READY`/`WAIT`）与写锁 `writable_paths` |
-| 动手前 / 改动后 | `exdevai scope` | 校验改动集合全部落在工单写锁内（越界返回 1） |
+| 刷新脚手架 | `exdevai sync` | 安全刷新 `.githooks/*`、项目级 Skill（`sync --skill`）与工单模板，绝不改动 `exdevai.toml` / `AGENTS.md` / `spec/` |
+| 查看工单 | `exdevai handoff status` | 看清活跃工单的 id、状态、`depends_on` 就绪度（`READY`/`WAIT`）与写锁 `writable_paths` |
+| 认领工单 | `exdevai handoff claim <id> [--worktree] [--commit]` | 校验 `OPEN` 与依赖就绪后创建隔离 worktree、置 `IN_PROGRESS`、刷新 `base_commit` 并写入 `git-dir/exdevai_ticket` 硬绑定（免漏传 `EXDEVAI_TICKET`） |
+| 动手前 / 改动后 | `exdevai scope` | 校验改动集合全部落在工单写锁内（优先级：显式参数 > `EXDEVAI_TICKET` > `git-dir/exdevai_ticket` > 唯一 `IN_PROGRESS`，越界返回 1） |
 | 提交前 | `exdevai check` | 工单格式、写锁不相交、`AGENTS.md` 上限、`dev_temp` 守卫与已勾选的 `guards.rules` |
 | 交付前 | `exdevai verify <target>` | 执行 `exdevai.toml` 中该门禁步骤（自动叠加未入库的 `dev_temp/exdevai.local.toml` 本机 `prepend_path`/`env`），退出码原样透传 |
 | 换机器 | `exdevai skill install` | 重新安装本 Skill |
@@ -31,8 +32,9 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 
 ## 铁律
 
-- 不执行 `git push`；临时文件放仓库内已忽略的 `dev_temp/`，不写系统临时目录。
-- 只改工单 `writable_paths` 内的文件；`AGENTS.md`、`spec/` 只读。
+- 不执行 `git push`；临时文件统一放仓库内已忽略的 `dev_temp/`，严禁向系统临时目录（`/tmp`、`/private/tmp`、`$TMPDIR`）写入——`hook agent-guard` 会对命令与原生文件写入工具双路硬拦截（exit 2）。
+- 只改工单 `writable_paths` 内的文件；`AGENTS.md`、`spec/` 只读；多 worktree 施工统一用 `exdevai handoff claim <id> --worktree --commit` 绑定工单（`handoff close` 自动解绑）。
+- 跨平台宿主文件路径一律用标准库拼装（`filepath.Join` / `pathlib.Path` / `PathBuf` / `path.join`），对应内置规则 `go/py/rust/ts-path-stdlib` 与聚合规则 `no-manual-path-concat`（确属例外行内标注 `exdevai:allow-path`）。
 - 重型编译 / 单测调试优先走 `exdevai verify <target>`（临时单条命令用 `exdevai verify <target> -- <cmd...>` 复用资源保护），按需在 `exdevai.toml` 配置 `lock`、`lock_timeout`、`low_priority = true`、`timeout`（超时强杀退出码 124）与 `env`（限并发线程）。
 - 资源边界：`exdevai` 无法硬切驱动层 GPU 算力、控制内存 OOM，也管不到绕过 `verify` 的裸 `cargo` 与 IDE 后台 `rust-analyzer`；遇编译卡死、OOM 或多 worktree 冷编译慢时，先 `exdevai knowledgebase search rust` 再提示用户在 `~/.cargo/config.toml` 限制 `[build] jobs`、配 `sccache`、隔离 `rust-analyzer` 的 `target-dir`，并用 `lock = "gpu"` + `RUST_TEST_THREADS = "1"` 串行化 GPU 测试。
 - 约束按项目自选：每个仓库在 `exdevai.toml` 显式勾选自身要受的规则（`[project].conventions`、`[guards].rules`、`[rules.<name>]` 目录范围、`[agents].check_size`），未勾选的不强加；TS npm 包用 `--preset ts-pkg`（含 `ts-pkg-verdaccio` 与三条原子规则，按需勾选 `ts-pkg-verdaccio-probe` 探测本地 Verdaccio），WebView / Web 应用用 `--preset ts`。

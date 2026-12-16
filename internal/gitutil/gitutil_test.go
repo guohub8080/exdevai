@@ -66,6 +66,17 @@ func TestFindRootWorktree(t *testing.T) {
 	if sha, err := ShortSHA(wt); err != nil || sha != repo.HEAD(t) {
 		t.Errorf("worktree 内 ShortSHA = (%q, %v)", sha, err)
 	}
+	mainGitDir, err := GitDir(repo.Root)
+	if err != nil {
+		t.Fatalf("主仓 GitDir 失败: %v", err)
+	}
+	wtGitDir, err := GitDir(wt)
+	if err != nil {
+		t.Fatalf("worktree GitDir 失败: %v", err)
+	}
+	if mainGitDir == wtGitDir || !strings.Contains(filepath.ToSlash(wtGitDir), "/.git/worktrees/") {
+		t.Errorf("worktree GitDir 应独立于主仓: main=%q wt=%q", mainGitDir, wtGitDir)
+	}
 }
 
 func TestShortSHAAndCommitExists(t *testing.T) {

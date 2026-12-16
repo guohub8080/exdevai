@@ -342,3 +342,68 @@ func TestScopeSiblingTicketsInHistory(t *testing.T) {
 		t.Fatalf("handoffs/TEMPLATE.md 不应被豁免: (%v, %v)\n%s", ok, err, out)
 	}
 }
+
+func TestScopeWorktreeBindingPriority(t *testing.T) {
+	repo := newSandbox(t)
+	relA := writeTicket(t, repo, "w-001", "IN_PROGRESS", nil, []string{"cmd/**"}, "")
+	relB := writeTicket(t, repo, "w-002", "IN_PROGRESS", nil, []string{"docs/**"}, "")
+	repo.Commit(t, "issue two tickets", relA, relB)
+
+	// 无绑定、无环境变量、无显式参数 → 多张 IN_PROGRESS 报错
+	opts, _, _ := defOpts(repo)
+	if _, err, _ := runScope(&opts); err == nil || !strings.Contains(err.Error(), "存在 2 张 IN_PROGRESS 工单") {
+		t.Fatalf("无绑定时多张 IN_PROGRESS 应报错: %v", err)
+	}
+
+	// 优先级 3：写入 git-dir/exdevai_ticket 绑定 w-001 后，免传参数与环境变量即可锁定 w-001
+	if _, err := BindTicket(repo.Root, "w-001"); err != nil {
+		t.Fatalf("BindTicket 失败: %v", err)
+	}
+	repo.Write(t, "cmd/ok.go", "package cmd\n")
+	opts, _, _ = defOpts(repo)
+	if ok, err, out := runScope(&opts); err != nil || !ok || !strings.Contains(out, "工单 w-001") {
+		t.Fatalf("绑定 w-001 后 scope 应自动选中 w-001 并通过: (%v, %v)\n%s", ok, err, out)
+	}
+	repo.Write(t, "docs/cross.md", "x\n")
+	if ok, err, out := runScope(&opts); err != nil || ok || !strings.Contains(out, "- docs/cross.md") {
+		t.Fatalf("绑定 w-001 时 docs/cross.md 应越界: (%v, %v)\n%s", ok, err, out)
+	}
+
+	// 优先级 2：EXDEVAI_TICKET 优先于绑定文件
+	opts, _, _ = defOpts(repo)
+	opts.EnvTicket = "w-002"
+	if ok, err, out := runScope(&opts); err != nil || ok || !strings.Contains(out, "工单 w-002") || !strings.Contains(out, "- cmd/ok.go") {
+		t.Fatalf("EXDEVAI_TICKET 应优先于 exdevai_ticket 绑定: (%v, %v)\n%s", ok, err, out)
+	}
+
+	// 优先级 1：显式工单参数优先于 EXDEVAI_TICKET 与绑定文件
+	repo.Remove(t, "docs/cross.md")
+	opts, _, _ = defOpts(repo)
+	opts.Ticket = relA
+	opts.EnvTicket = "w-002"
+	if ok, err, out := runScope(&opts); err != nil || !ok || !strings.Contains(out, "工单 w-001") {
+		t.Fatalf("显式 Ticket 应优先于 EnvTicket 与绑定文件: (%v, %v)\n%s", ok, err, out)
+	}
+
+	// 绑定文件同样接受 PARTIAL_VERIFIED 状态
+	patchTicket(t, repo, relA, "status: IN_PROGRESS", "status: PARTIAL_VERIFIED")
+	opts, _, _ = defOpts(repo)
+	if ok, err, out := runScope(&opts); err != nil || !ok || !strings.Contains(out, "工单 w-001（status=PARTIAL_VERIFIED") {
+		t.Fatalf("绑定文件应识别 PARTIAL_VERIFIED 工单: (%v, %v)\n%s", ok, err, out)
+	}
+
+	// 绑定文件指向非 IN_PROGRESS/PARTIAL_VERIFIED（如 READY_FOR_REVIEW）或不存在工单时，回退至优先级 4（唯一 IN_PROGRESS = w-002）
+	patchTicket(t, repo, relA, "status: PARTIAL_VERIFIED", "status: READY_FOR_REVIEW")
+	repo.Remove(t, "cmd/ok.go")
+	opts, _, _ = defOpts(repo)
+	if ok, err, out := runScope(&opts); err != nil || ok || !strings.Contains(out, "工单 w-002") {
+		t.Fatalf("绑定工单已非 IN_PROGRESS/PARTIAL_VERIFIED 时应回退到唯一 IN_PROGRESS 工单 w-002: (%v, %v)\n%s", ok, err, out)
+	}
+	if _, err := BindTicket(repo.Root, "gone-999"); err != nil {
+		t.Fatal(err)
+	}
+	opts, _, _ = defOpts(repo)
+	if ok, err, out := runScope(&opts); err != nil || ok || !strings.Contains(out, "工单 w-002") {
+		t.Fatalf("绑定工单不存在时应回退到唯一 IN_PROGRESS 工单 w-002: (%v, %v)\n%s", ok, err, out)
+	}
+}

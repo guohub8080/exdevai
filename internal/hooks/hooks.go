@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/guohub8080/exdevai/internal/config"
@@ -103,9 +104,15 @@ func AgentGuard(o Options) (blocked bool, err error) {
 		}
 	}
 	paths := make([]string, 0, len(calls))
+	seenPath := map[string]bool{}
 	for _, call := range calls {
 		if !isReadOnlyTool(call.tool) {
-			paths = append(paths, call.paths...)
+			for _, p := range call.paths {
+				if !seenPath[p] {
+					seenPath[p] = true
+					paths = append(paths, p)
+				}
+			}
 		}
 	}
 	if len(paths) > 0 {
@@ -117,6 +124,15 @@ func AgentGuard(o Options) (blocked bool, err error) {
 					break
 				}
 			}
+		}
+		tmpBad, err := tmpPathViolations(o, paths, base)
+		if err != nil {
+			return blocked, err
+		}
+		for _, p := range tmpBad {
+			fmt.Fprintln(o.ErrW, tmpPathBlockedMsg)
+			fmt.Fprintf(o.ErrW, "         路径: %s\n", p)
+			blocked = true
 		}
 		bad, hint, err := writeLockViolations(o, paths, base)
 		if err != nil {
@@ -232,7 +248,13 @@ type toolCall struct {
 }
 
 var (
-	pathKeys    = []string{"path", "file_path", "filePath", "Path", "target_file", "targetFile", "TargetFile"}
+	pathKeys = []string{
+		"file_path", "filepath", "filePath", "FilePath",
+		"path", "Path",
+		"target_file", "targetFile", "TargetFile",
+		"notebook_path", "notebookPath", "NotebookPath",
+		"destination", "Destination",
+	}
 	commandKeys = []string{"command", "CommandLine", "command_line", "commandLine", "cmd"}
 	inputKeys   = []string{"tool_input", "toolInput", "input", "arguments"}
 )
@@ -333,19 +355,21 @@ func eventCalls(m map[string]any) []toolCall {
 	return []toolCall{{tool: tool}}
 }
 
-// buildCall 从工具输入对象中提取路径与命令。
+// buildCall 从工具输入对象中递归提取文件路径与命令。
 func buildCall(tool string, in map[string]any) toolCall {
 	call := toolCall{tool: tool}
 	patch := isPatchTool(tool)
-	for _, k := range pathKeys {
-		if v, ok := in[k]; ok {
-			call.paths = append(call.paths, stringValues(v)...)
-		}
-	}
+	seen := map[string]bool{}
+	collectPaths(in, seen, &call.paths)
 	if patch {
 		for _, k := range []string{"input", "patch", "patch_text", "command"} {
 			for _, s := range stringValues(in[k]) {
-				call.paths = append(call.paths, patchPaths(s)...)
+				for _, p := range patchPaths(s) {
+					if !seen[p] {
+						seen[p] = true
+						call.paths = append(call.paths, p)
+					}
+				}
 			}
 		}
 		return call
@@ -358,6 +382,38 @@ func buildCall(tool string, in map[string]any) toolCall {
 		}
 	}
 	return call
+}
+
+// collectPaths 递归遍历嵌套 JSON 对象与数组，按稳定顺序提取所有已知文件路径字段的字符串值。
+func collectPaths(v any, seen map[string]bool, out *[]string) {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, k := range pathKeys {
+			if val, ok := x[k]; ok {
+				for _, s := range stringValues(val) {
+					if !seen[s] {
+						seen[s] = true
+						*out = append(*out, s)
+					}
+				}
+			}
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			switch nested := x[k].(type) {
+			case map[string]any, []any:
+				collectPaths(nested, seen, out)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			collectPaths(item, seen, out)
+		}
+	}
 }
 
 // stringValues 把字符串或字符串数组归一化为切片；其他类型忽略。

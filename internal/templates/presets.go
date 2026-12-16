@@ -30,7 +30,8 @@ var commonPresetRules = []string{
 // presetRegistry 按固定顺序定义全部内置语言预设。
 var presetRegistry = []presetSpec{
 	{
-		name: PresetGo,
+		name:  PresetGo,
+		rules: []string{"go-path-stdlib"},
 		verifyBlock: `[verify.go]
 steps = [
   { cmd = "go vet ./..." },
@@ -39,7 +40,7 @@ steps = [
 	},
 	{
 		name:  PresetRust,
-		rules: []string{"rust-no-unwrap"},
+		rules: []string{"rust-no-unwrap", "rust-path-stdlib"},
 		verifyBlock: `[verify.rust]
 # 按需开启资源防锁死（多 AI 并行、防桌面/GPU 卡死时取消注释）：
 # lock = "rust-build"
@@ -54,7 +55,7 @@ steps = [
 	},
 	{
 		name:  PresetPy,
-		rules: []string{"py-utf8"},
+		rules: []string{"py-utf8", "py-path-stdlib"},
 		verifyBlock: `[verify.py]
 steps = [
   { cmd = "pytest" },
@@ -65,6 +66,7 @@ steps = [
 		rules: []string{
 			"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
 			"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+			"ts-path-stdlib",
 		},
 		verifyBlock: `[verify.ts]
 steps = [
@@ -77,7 +79,7 @@ steps = [
 		rules: []string{
 			"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
 			"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
-			"ts-pkg-verdaccio",
+			"ts-path-stdlib", "ts-pkg-verdaccio",
 		},
 		verifyBlock: `[verify.ts]
 steps = [

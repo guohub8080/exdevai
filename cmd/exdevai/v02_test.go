@@ -450,6 +450,8 @@ func TestRulesListCLI(t *testing.T) {
 		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
 		"ts-pkg-no-publish-registry", "ts-pkg-no-npmrc-registry", "ts-pkg-no-link",
 		"ts-pkg-verdaccio", "ts-pkg-verdaccio-probe",
+		"go-path-stdlib", "py-path-stdlib", "rust-path-stdlib", "ts-path-stdlib",
+		"no-manual-path-concat",
 	}
 	code, out, errOut := execCLI("", "rules", "list")
 	if code != 0 || errOut != "" {

@@ -1,5 +1,5 @@
 // Package handoff 实现工单状态机命令：status（列表）、new（基于内置模板签发）、
-// close（归档）与 sync-base（刷新活跃工单的 base_commit）。
+// claim（认领并按 worktree 绑定）、close（归档）与 sync-base（刷新活跃工单的 base_commit）。
 package handoff
 
 import (
@@ -38,6 +38,16 @@ type NewOptions struct {
 	Platforms []string // 为空时填 any
 	Write     []string // 为空时填 internal/**
 	Depends   []string // 可选前置依赖工单 id 列表（--depends a,b）
+}
+
+// ClaimOptions 是 exdevai handoff claim 的选项。
+type ClaimOptions struct {
+	Ref      string // 工单 id 或路径
+	Owner    string // 可选：非空时更新 frontmatter owner
+	Worktree bool   // 是否基于当前 HEAD 创建隔离 git worktree
+	Dir      string // 可选：worktree 目录（为空默认 dev_temp/worktrees/<id>）
+	Branch   string // 可选：worktree 分支名（为空默认 work/<id>；仅与 Worktree 联用）
+	Commit   bool   // 是否显式暂存该工单并生成规范认领提交
 }
 
 // CloseOptions 是 exdevai handoff close 的选项。
@@ -119,10 +129,7 @@ func archivedIDs(root string) map[string]bool {
 	return out
 }
 
-func formatDepends(deps []string, active map[string]frontmatter.Status, archived map[string]bool) string {
-	if len(deps) == 0 {
-		return "-"
-	}
+func unreadyDepends(deps []string, active map[string]frontmatter.Status, archived map[string]bool) []string {
 	var waiting []string
 	for _, raw := range deps {
 		dep := strings.TrimSpace(raw)
@@ -138,6 +145,14 @@ func formatDepends(deps []string, active map[string]frontmatter.Status, archived
 		}
 		waiting = append(waiting, dep+":missing")
 	}
+	return waiting
+}
+
+func formatDepends(deps []string, active map[string]frontmatter.Status, archived map[string]bool) string {
+	if len(deps) == 0 {
+		return "-"
+	}
+	waiting := unreadyDepends(deps, active, archived)
 	if len(waiting) == 0 {
 		return "READY (" + strings.Join(deps, ", ") + ")"
 	}
@@ -304,6 +319,149 @@ func fillMatrix(body string, platforms []string) string {
 	return body
 }
 
+// Claim 认领一张 OPEN 活跃工单：校验状态与 depends_on 就绪度，按需基于当前 HEAD 创建隔离 worktree，
+// 将目标工作树的私有 git-dir 绑定到该工单（<git-dir>/exdevai_ticket），并原地更新 frontmatter
+// （status → IN_PROGRESS、可选 owner、base_commit → 认领前 HEAD 短 SHA，绝不触碰 ORDER/RECEIPT 正文）；
+// 若启用 Commit，则显式暂存工单文件并生成规范认领提交。
+func Claim(root string, o ClaimOptions, out io.Writer) error {
+	if strings.TrimSpace(o.Branch) != "" && !o.Worktree {
+		return errors.New("--branch 仅在与 --worktree 联用时有效")
+	}
+	name, err := activeNameFor(root, strings.TrimSpace(o.Ref), "认领")
+	if err != nil {
+		return err
+	}
+	rel := activeDir + "/" + name
+	src := filepath.Join(root, filepath.FromSlash(rel))
+	if !fileExists(src) {
+		return fmt.Errorf("工单不存在: %s", rel)
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	tk, err := frontmatter.ReadTicket(data)
+	if err != nil {
+		return fmt.Errorf("工单 %s: %w", rel, err)
+	}
+	id := strings.TrimSpace(tk.ID)
+	if id == "" {
+		id = strings.TrimSuffix(name, ".md")
+	}
+	switch tk.Status {
+	case frontmatter.StatusOpen:
+	case frontmatter.StatusDraft:
+		return fmt.Errorf("工单 %s 当前状态为 DRAFT，请先置为 OPEN 后再认领", id)
+	default:
+		return fmt.Errorf("工单 %s 当前状态为 %s，仅允许认领 OPEN 状态的工单", id, tk.Status)
+	}
+	if len(tk.DependsOn) > 0 {
+		activeTickets, err := governance.ActiveTickets(root)
+		if err != nil {
+			return err
+		}
+		activeStatus := make(map[string]frontmatter.Status, len(activeTickets))
+		for _, tf := range activeTickets {
+			if err := tf.Load(); err != nil {
+				return fmt.Errorf("工单 %s: %w", tf.Rel, err)
+			}
+			activeStatus[tf.T.ID] = tf.T.Status
+		}
+		if waiting := unreadyDepends(tk.DependsOn, activeStatus, archivedIDs(root)); len(waiting) > 0 {
+			return fmt.Errorf("工单 %s 的前置依赖尚未就绪: WAIT (%s)", id, strings.Join(waiting, ", "))
+		}
+	}
+
+	baseSHA, err := gitutil.ShortSHA(root)
+	if err != nil {
+		return fmt.Errorf("无法读取 HEAD 的短 SHA（%s 须是已有提交的 Git 仓库）: %w", root, err)
+	}
+
+	targetRoot := root
+	if o.Worktree {
+		wtDir := strings.TrimSpace(o.Dir)
+		if wtDir == "" {
+			wtDir = "dev_temp/worktrees/" + id
+		}
+		wtAbs := filepath.FromSlash(glob.ToPOSIX(wtDir))
+		if !filepath.IsAbs(wtAbs) {
+			wtAbs = filepath.Join(root, wtAbs)
+		}
+		wtAbs = filepath.Clean(wtAbs)
+		if _, err := os.Lstat(wtAbs); err == nil {
+			return fmt.Errorf("worktree 目录已存在: %s", wtDir)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		branch := strings.TrimSpace(o.Branch)
+		if branch == "" {
+			branch = "work/" + id
+		}
+		if err := os.MkdirAll(filepath.Dir(wtAbs), 0o755); err != nil {
+			return fmt.Errorf("创建 worktree 父目录失败: %w", err)
+		}
+		if err := gitutil.WorktreeAdd(root, wtAbs, branch); err != nil {
+			return fmt.Errorf("创建 worktree 失败: %w", err)
+		}
+		targetRoot = wtAbs
+		fmt.Fprintf(out, "[OK] 已创建 worktree: %s（branch: %s，base: %s）\n", glob.ToPOSIX(wtDir), branch, baseSHA)
+	}
+
+	targetTicket := filepath.Join(targetRoot, filepath.FromSlash(rel))
+	targetData := data
+	if fileExists(targetTicket) {
+		targetData, err = os.ReadFile(targetTicket)
+		if err != nil {
+			return fmt.Errorf("读取 %s: %w", rel, err)
+		}
+	}
+	updated, err := frontmatter.UpdateStatus(targetData, frontmatter.StatusInProgress)
+	if err != nil {
+		return fmt.Errorf("工单 %s: %w", rel, err)
+	}
+	owner := strings.TrimSpace(o.Owner)
+	if owner != "" {
+		updated, err = frontmatter.UpdateScalar(updated, "owner", frontmatter.Scalar(owner))
+		if err != nil {
+			return fmt.Errorf("工单 %s: %w", rel, err)
+		}
+	}
+	updated, err = frontmatter.UpdateScalar(updated, "base_commit", frontmatter.Scalar(baseSHA))
+	if err != nil {
+		return fmt.Errorf("工单 %s: %w", rel, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(targetTicket), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(targetTicket, updated, 0o644); err != nil {
+		return fmt.Errorf("写入 %s: %w", rel, err)
+	}
+
+	bindingPath, err := governance.BindTicket(targetRoot, id)
+	if err != nil {
+		return fmt.Errorf("绑定工作树工单失败: %w", err)
+	}
+	if owner != "" {
+		fmt.Fprintf(out, "[OK] 已认领工单: %s（status: IN_PROGRESS，owner: %s，base_commit: %s）\n", rel, owner, baseSHA)
+	} else {
+		fmt.Fprintf(out, "[OK] 已认领工单: %s（status: IN_PROGRESS，base_commit: %s）\n", rel, baseSHA)
+	}
+	fmt.Fprintf(out, "[OK] 已绑定工作树工单: %s → %s\n", id, filepath.ToSlash(bindingPath))
+
+	if o.Commit {
+		if err := gitutil.AddPaths(targetRoot, rel); err != nil {
+			return fmt.Errorf("暂存工单 %s 失败: %w", rel, err)
+		}
+		msg := "docs(handoff): claim " + id
+		if err := gitutil.CommitOnly(targetRoot, msg, rel); err != nil {
+			return fmt.Errorf("生成认领提交失败: %w", err)
+		}
+		commitSHA, _ := gitutil.ShortSHA(targetRoot)
+		fmt.Fprintf(out, "[OK] 已生成认领提交: %s（%s）\n", commitSHA, msg)
+	}
+	return nil
+}
+
 // Close 把 handoffs/active/ 下的工单 status 改为 CLOSED 并移动到 handoffs/archive/（ORDER 与 RECEIPT 正文原样保留）。
 // ref 可以是工单 id 或指向 active 工单的路径。
 func Close(root, ref string, out io.Writer) error {
@@ -354,6 +512,11 @@ func CloseWithOptions(root, ref string, opts CloseOptions, out io.Writer) error 
 	closedID := strings.TrimSpace(closedTK.ID)
 	if closedID == "" {
 		closedID = strings.TrimSuffix(name, ".md")
+	}
+	if cleared, cerr := governance.ClearBoundTicketIfMatches(root, closedID, strings.TrimSuffix(name, ".md")); cerr != nil {
+		return fmt.Errorf("清理工作树工单绑定失败: %w", cerr)
+	} else if cleared {
+		fmt.Fprintf(out, "[INFO] 已清理当前工作树工单绑定: %s\n", closedID)
 	}
 	return handleClosedDependents(root, closedID, opts.RefreshDependents, out)
 }
@@ -475,13 +638,17 @@ func refreshTicketBase(tf *governance.TicketFile, sha string, out io.Writer) err
 
 // activeName 把引用解析为 handoffs/active/ 下的文件名；指向其他位置的路径一律拒绝。
 func activeName(root, ref string) (string, error) {
+	return activeNameFor(root, ref, "归档")
+}
+
+func activeNameFor(root, ref, action string) (string, error) {
 	if ref == "" {
 		return "", errors.New("缺少工单 id 或路径")
 	}
 	if !strings.ContainsAny(ref, `/\`) {
 		ref = strings.TrimSuffix(ref, ".md") + ".md"
 		if strings.EqualFold(ref, "TEMPLATE.md") {
-			return "", errors.New("TEMPLATE.md 是工单模板，不能归档")
+			return "", fmt.Errorf("TEMPLATE.md 是工单模板，不能%s", action)
 		}
 	} else {
 		abs := filepath.FromSlash(glob.ToPOSIX(ref))
@@ -491,11 +658,13 @@ func activeName(root, ref string) (string, error) {
 					abs = candidate
 				}
 			}
-			abs = filepath.Join(root, abs)
+			if !filepath.IsAbs(abs) {
+				abs = filepath.Join(root, abs)
+			}
 		}
 		rel, ok := glob.Rel(root, "", abs)
 		if !ok || !strings.HasPrefix(rel, activeDir+"/") {
-			return "", fmt.Errorf("只能归档 %s/ 下的工单，实际引用: %s", activeDir, ref)
+			return "", fmt.Errorf("只能%s %s/ 下的工单，实际引用: %s", action, activeDir, ref)
 		}
 		ref = strings.TrimPrefix(rel, activeDir+"/")
 	}

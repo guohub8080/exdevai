@@ -3,12 +3,15 @@ package hooks
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/guohub8080/exdevai/internal/config"
 	"github.com/guohub8080/exdevai/internal/gitutil/gitutiltest"
+	"github.com/guohub8080/exdevai/internal/governance"
 )
 
 type harness struct {
@@ -183,6 +186,28 @@ func TestPreCommit(t *testing.T) {
 			t.Fatalf("指定工单后越界应拦截: (%v, %v)", blocked, err)
 		}
 	})
+
+	t.Run("worktree 本地 exdevai_ticket 绑定优先于多工单歧义且低于 EXDEVAI_TICKET", func(t *testing.T) {
+		h := newHarness(t)
+		relA := h.repo.Ticket(t, "w-001", "IN_PROGRESS", "cmd/**")
+		relB := h.repo.Ticket(t, "w-002", "IN_PROGRESS", "docs/**")
+		h.repo.Commit(t, "add two tickets", relA, relB)
+
+		if _, err := governance.BindTicket(h.repo.Root, "w-001"); err != nil {
+			t.Fatalf("BindTicket 失败: %v", err)
+		}
+		h.repo.Write(t, "cmd/ok.go", "package cmd\n")
+		h.repo.Add(t, "cmd/ok.go")
+		if blocked, err := PreCommit(h.opts()); err != nil || blocked || !strings.Contains(h.out.String(), "工单 w-001") {
+			t.Fatalf("绑定 w-001 时暂存 cmd/ok.go 应放行: (%v, %v)\n%s\n%s", blocked, err, h.out.String(), h.errBuf.String())
+		}
+		// EXDEVAI_TICKET 优先于绑定文件
+		o := h.opts()
+		o.EnvTicket = "w-002"
+		if blocked, err := PreCommit(o); err != nil || !blocked || !strings.Contains(h.errBuf.String(), "工单 w-002") {
+			t.Fatalf("EXDEVAI_TICKET 应覆盖本地绑定并拦截 cmd/ok.go: (%v, %v)\n%s", blocked, err, h.errBuf.String())
+		}
+	})
 }
 
 func TestPrePush(t *testing.T) {
@@ -235,6 +260,8 @@ func TestAgentGuardBadStdin(t *testing.T) {
 
 func TestAgentGuardWriteLock(t *testing.T) {
 	h := newHarness(t)
+	// t.TempDir() 位于系统临时目录下，本用例专注校验写锁边界（临时目录拦截在 TestAgentGuardTmpPaths 专项测试）。
+	h.cfg.Guards.BlockTmpPaths = false
 	h.repo.Ticket(t, "w-001", "IN_PROGRESS", "cmd/**", "internal/**", "README.md")
 	root := filepath.ToSlash(h.repo.Root)
 
@@ -446,4 +473,108 @@ func TestAgentGuardCommands(t *testing.T) {
 	if err != nil || !blocked || !strings.Contains(stderr, pushBlockedMsg) || !strings.Contains(stderr, "路径越过工单写锁: AGENTS.md") {
 		t.Fatalf("应同时拦截命令与路径: (%v, %v)\n%s", blocked, err, stderr)
 	}
+}
+
+func TestAgentGuardTmpPaths(t *testing.T) {
+	h := newHarness(t)
+	root := filepath.ToSlash(h.repo.Root)
+	customTmp := t.TempDir()
+	t.Setenv("TMPDIR", customTmp)
+	customTmpPOSIX := filepath.ToSlash(customTmp)
+
+	cases := []struct {
+		name    string
+		stdin   string
+		blocked bool
+	}{
+		// 原生文件写入/编辑工具拦截（覆盖全部路径字段与嵌套结构）
+		{"Write 写 /tmp", `{"tool_name":"Write","tool_input":{"file_path":"/tmp/x.txt","content":"hi"}}`, true},
+		{"Edit 写 /private/tmp", `{"tool_name":"Edit","tool_input":{"file_path":"/private/tmp/ivtest.go","old_string":"a","new_string":"b"}}`, true},
+		{"MultiEdit 顶层 file_path 写 /tmp", `{"tool_name":"MultiEdit","tool_input":{"file_path":"/tmp/multi.go","edits":[{"old_string":"a","new_string":"b"}]}}`, true},
+		{"MultiEdit 嵌套 edits 写 /private/tmp", `{"tool_name":"MultiEdit","tool_input":{"edits":[{"path":"dev_temp/ok.go"},{"file_path":"/private/tmp/nested.go"}]}}`, true},
+		{"write_file 使用 Path 字段", `{"tool_name":"write_file","tool_input":{"Path":"/tmp/a.txt","Content":"ok"}}`, true},
+		{"edit_file 使用 filepath 字段", `{"tool_name":"edit_file","tool_input":{"filepath":"/tmp/b.txt"}}`, true},
+		{"target_file 写 /tmp", `{"tool_name":"replace_file_content","tool_input":{"target_file":"/tmp/c.go"}}`, true},
+		{"TargetFile 写 /private/tmp", `{"tool_name":"write_to_file","tool_input":{"TargetFile":"/private/tmp/d.go"}}`, true},
+		{"NotebookEdit 使用 notebook_path", `{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"/tmp/nb.ipynb","new_source":"1"}}`, true},
+		{"copy_file 使用 destination", `{"tool_name":"copy_file","tool_input":{"source":"README.md","destination":"/tmp/copied.md"}}`, true},
+		{"apply_patch 写 /tmp", `{"tool_name":"apply_patch","tool_input":{"input":"*** Begin Patch\n*** Add File: /tmp/patch.txt\n+x\n*** End Patch"}}`, true},
+		{"命中 TMPDIR 环境变量目录", `{"tool_name":"Write","tool_input":{"file_path":` + jsonQuote(customTmpPOSIX+"/sub/leak.go") + `}}`, true},
+		{"字面 $TMPDIR 前缀", `{"tool_name":"Write","tool_input":{"file_path":"$TMPDIR/leak.txt"}}`, true},
+		{"字面 ${TMPDIR} 前缀", `{"tool_name":"Write","tool_input":{"file_path":"${TMPDIR}/leak.txt"}}`, true},
+		{"相对路径穿越到 /tmp", `{"tool_name":"Write","tool_input":{"file_path":"../../../../../../../../../../tmp/escape.txt"}}`, true},
+		{"Bash 重定向 /tmp", `{"tool_name":"Bash","tool_input":{"command":"echo hi > /tmp/x.txt"}}`, true},
+		{"Bash 写 /private/tmp", `{"tool_name":"Bash","tool_input":{"command":"touch /private/tmp/ivtest.go"}}`, true},
+
+		// 合法路径与只读工具放行（0 误报）
+		{"仓库内相对 dev_temp/ 放行", `{"tool_name":"Write","tool_input":{"file_path":"dev_temp/probes/ivtest.go","content":"/tmp/in-content-only"}}`, false},
+		{"仓库内绝对 dev_temp/ 放行", `{"tool_name":"Edit","tool_input":{"file_path":` + jsonQuote(root+"/dev_temp/cache/out.txt") + `}}`, false},
+		{"仓库内普通代码文件放行", `{"tool_name":"Write","tool_input":{"file_path":"cmd/app/main.go"}}`, false},
+		{"仓库外非临时目录放行", `{"tool_name":"Write","tool_input":{"file_path":"/etc/hosts"}}`, false},
+		{"Read 读 /tmp 放行", `{"tool_name":"Read","tool_input":{"file_path":"/tmp/x.txt"}}`, false},
+		{"read_file 读 /private/tmp 放行", `{"tool_name":"read_file","tool_input":{"Path":"/private/tmp/ivtest.go"}}`, false},
+		{"NotebookRead 读 /tmp 放行", `{"tool_name":"NotebookRead","tool_input":{"notebook_path":"/tmp/nb.ipynb"}}`, false},
+		{"Grep 搜 /tmp 放行", `{"tool_name":"Grep","tool_input":{"path":"/tmp","pattern":"foo"}}`, false},
+		{"Bash 读 /tmp 放行", `{"tool_name":"Bash","tool_input":{"command":"cat /tmp/x.txt"}}`, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			o := h.opts()
+			blocked, stderr := h.guard(t, o, c.stdin)
+			if blocked != c.blocked {
+				t.Fatalf("blocked = %v, 期望 %v\nstderr:\n%s", blocked, c.blocked, stderr)
+			}
+			if c.blocked {
+				if !strings.Contains(stderr, "[BLOCKED]") || !strings.Contains(stderr, "dev_temp/") {
+					t.Errorf("拦截信息应明确提示改用 dev_temp/:\n%s", stderr)
+				}
+			} else if stderr != "" {
+				t.Errorf("放行时不应输出 stderr: %q", stderr)
+			}
+		})
+	}
+
+	t.Run("TMPDIR 指向当前仓库 dev_temp/ 时放行仓库内该目录", func(t *testing.T) {
+		repoTmp := filepath.Join(h.repo.Root, "dev_temp", "tmp")
+		if err := os.MkdirAll(repoTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", repoTmp)
+		for _, payload := range []string{
+			`{"tool_name":"Write","tool_input":{"file_path":` + jsonQuote(filepath.ToSlash(repoTmp)+"/probe.txt") + `}}`,
+			`{"tool_name":"Write","tool_input":{"file_path":"$TMPDIR/probe.txt"}}`,
+			`{"tool_name":"Write","tool_input":{"file_path":"dev_temp/tmp/probe.txt"}}`,
+		} {
+			if blocked, stderr := h.guard(t, h.opts(), payload); blocked {
+				t.Errorf("落在仓库 dev_temp/ 内的路径不应被拦截: %s\n%s", payload, stderr)
+			}
+		}
+		// 即使 TMPDIR 指向 dev_temp/，直接写 /tmp 仍必须拦截
+		if blocked, _ := h.guard(t, h.opts(), `{"tool_name":"Write","tool_input":{"file_path":"/tmp/still-bad.txt"}}`); !blocked {
+			t.Error("即使 TMPDIR 指向 dev_temp/，直接写 /tmp 仍应拦截")
+		}
+	})
+
+	t.Run("软链指向系统临时目录时展开后拦截", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX 软链测试仅在类 Unix 平台运行")
+		}
+		linkDir := filepath.Join(t.TempDir(), "link_to_tmp")
+		if err := os.Symlink(customTmp, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		payload := `{"tool_name":"Write","tool_input":{"file_path":` + jsonQuote(filepath.ToSlash(linkDir)+"/newsub/x.go") + `}}`
+		if blocked, stderr := h.guard(t, h.opts(), payload); !blocked {
+			t.Errorf("经软链指向 TMPDIR 的路径应被拦截\nstderr:\n%s", stderr)
+		}
+	})
+
+	t.Run("block_tmp_paths=false 时关闭文件工具 /tmp 拦截", func(t *testing.T) {
+		h.cfg.Guards.BlockTmpPaths = false
+		t.Cleanup(func() { h.cfg.Guards.BlockTmpPaths = true })
+		if blocked, stderr := h.guard(t, h.opts(), `{"tool_name":"Write","tool_input":{"file_path":"/tmp/x.txt"}}`); blocked {
+			t.Errorf("关闭 block_tmp_paths 时应放行:\n%s", stderr)
+		}
+	})
 }

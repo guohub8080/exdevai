@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	activeDir    = "handoffs/active"
-	archiveDir   = "handoffs/archive"
-	templatePath = "handoffs/TEMPLATE.md"
-	statusEnum   = "DRAFT | OPEN | IN_PROGRESS | BLOCKED | PARTIAL_VERIFIED | READY_FOR_REVIEW | CLOSED"
+	activeDir         = "handoffs/active"
+	archiveDir        = "handoffs/archive"
+	templatePath      = "handoffs/TEMPLATE.md"
+	statusEnum        = "DRAFT | OPEN | IN_PROGRESS | BLOCKED | PARTIAL_VERIFIED | READY_FOR_REVIEW | CLOSED"
+	TicketBindingFile = "exdevai_ticket"
 )
 
 // Options 是 check / scope 的公共入参。
@@ -131,13 +132,124 @@ func isPathRef(ref string) bool {
 	return strings.ContainsAny(ref, `/\`) || strings.HasSuffix(ref, ".md")
 }
 
-// PickTicket 选定写锁工单：显式引用 arg > 环境变量 env > 唯一的 IN_PROGRESS 工单。
-// 没有任何可用来源时返回 found=false；IN_PROGRESS 多于一张且未显式指定时返回错误。
+// TicketBindingPath 返回当前仓库或 worktree 私有 git 目录下的工单绑定文件路径（<git-dir>/exdevai_ticket）。
+func TicketBindingPath(root string) (string, error) {
+	gitDir, err := gitutil.GitDir(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(gitDir, TicketBindingFile), nil
+}
+
+// BindTicket 将工单 id 写入当前仓库或 worktree 的私有 <git-dir>/exdevai_ticket，实现按 worktree 物理隔离。
+func BindTicket(root, id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return "", fmt.Errorf("非法工单绑定 id %q", id)
+	}
+	p, err := TicketBindingPath(root)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(p, []byte(id+"\n"), 0o644); err != nil {
+		return "", fmt.Errorf("写入工作树工单绑定 %s: %w", p, err)
+	}
+	return p, nil
+}
+
+// ReadBoundTicket 读取当前仓库或 worktree 的 <git-dir>/exdevai_ticket；非 Git 仓库或文件不存在/为空时返回 ("", false, nil)。
+func ReadBoundTicket(root string) (string, bool, error) {
+	p, err := TicketBindingPath(root)
+	if err != nil {
+		return "", false, nil
+	}
+	data, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("读取工作树工单绑定 %s: %w", p, err)
+	}
+	id := strings.TrimSpace(string(data))
+	if id == "" {
+		return "", false, nil
+	}
+	return id, true, nil
+}
+
+// ClearBoundTicketIfMatches 在当前 <git-dir>/exdevai_ticket 指向 ids 中任一工单时将其删除；不匹配或不存在时静默返回 false。
+func ClearBoundTicketIfMatches(root string, ids ...string) (bool, error) {
+	p, err := TicketBindingPath(root)
+	if err != nil {
+		return false, nil
+	}
+	data, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("读取工作树工单绑定 %s: %w", p, err)
+	}
+	cur := strings.TrimSpace(string(data))
+	if cur == "" {
+		return false, nil
+	}
+	matched := false
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" && cur == id {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false, nil
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("删除工作树工单绑定 %s: %w", p, err)
+	}
+	return true, nil
+}
+
+// resolveBoundTicket 校验 <git-dir>/exdevai_ticket 指向的活跃工单是否存在且处于 IN_PROGRESS / PARTIAL_VERIFIED。
+func resolveBoundTicket(root string) (*TicketFile, bool, error) {
+	id, ok, err := ReadBoundTicket(root)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	cleanID := strings.TrimSuffix(id, ".md")
+	if cleanID == "" || strings.ContainsAny(cleanID, `/\`) || strings.Contains(cleanID, "..") {
+		return nil, false, nil
+	}
+	rel := activeDir + "/" + cleanID + ".md"
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if !fileExists(abs) {
+		return nil, false, nil
+	}
+	tf := &TicketFile{Rel: rel, Abs: abs}
+	if err := tf.Load(); err != nil {
+		return nil, false, fmt.Errorf("工作树绑定工单 %s 加载失败: %w", rel, err)
+	}
+	if tf.T.Status != frontmatter.StatusInProgress && tf.T.Status != frontmatter.StatusPartialVerified {
+		return nil, false, nil
+	}
+	return tf, true, nil
+}
+
+// PickTicket 选定写锁工单：
+//  1. 显式引用 arg（仅 scope）
+//  2. 环境变量 EXDEVAI_TICKET
+//  3. 当前 git-dir 下的 exdevai_ticket 绑定文件（对应活跃工单存在且处于 IN_PROGRESS / PARTIAL_VERIFIED）
+//  4. 仓库内唯一一张 IN_PROGRESS 工单
+//
+// 没有任何可用来源时返回 found=false；IN_PROGRESS 多于一张且未通过前三级指定时返回错误。
 func PickTicket(root, arg, env string) (*TicketFile, bool, error) {
 	for _, ref := range []string{arg, env} {
 		if tf, found, err := ResolveTicket(root, ref); found || err != nil {
 			return tf, found, err
 		}
+	}
+	if tf, found, err := resolveBoundTicket(root); found || err != nil {
+		return tf, found, err
 	}
 	inProgress, err := InProgressTickets(root)
 	if err != nil {
@@ -153,7 +265,7 @@ func PickTicket(root, arg, env string) (*TicketFile, bool, error) {
 	for _, tf := range inProgress {
 		ids = append(ids, tf.T.ID)
 	}
-	return nil, false, fmt.Errorf("存在 %d 张 IN_PROGRESS 工单（%s），请显式指定工单路径或设置 EXDEVAI_TICKET", len(ids), strings.Join(ids, ", "))
+	return nil, false, fmt.Errorf("存在 %d 张 IN_PROGRESS 工单（%s），请显式指定工单路径、设置 EXDEVAI_TICKET 或通过 exdevai handoff claim 绑定当前工作树", len(ids), strings.Join(ids, ", "))
 }
 
 // InProgressTickets 返回全部 status == IN_PROGRESS 的活跃工单；任一工单解析失败即报错。

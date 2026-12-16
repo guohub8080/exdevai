@@ -39,9 +39,9 @@ func TestSkillAsset(t *testing.T) {
 		t.Fatal("frontmatter 缺少 description")
 	}
 	for _, want := range []string{
-		"exdevai handoff status", "exdevai scope", "exdevai check", "exdevai verify", "exdevai skill install",
+		"exdevai handoff status", "exdevai handoff claim", "exdevai scope", "exdevai check", "exdevai verify", "exdevai skill install",
 		"exdevai knowledgebase index", "exdevai knowledgebase search", "exdevai knowledgebase show", "exdevai knowledgebase add",
-		"rust-best-practices", "golang-*", "inbox", "AGENTS.md", "exdevai rules list",
+		"rust-best-practices", "golang-*", "inbox", "AGENTS.md", "exdevai rules list", "no-manual-path-concat", "exdevai:allow-path",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("SKILL.md 应说明 %q:\n%s", want, text)

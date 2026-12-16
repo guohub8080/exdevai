@@ -556,3 +556,108 @@ func TestGitHooksEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestV053CLIFeatures(t *testing.T) {
+	t.Run("agent-guard 原生文件写入工具 /tmp 硬拦截返回退出码 2", func(t *testing.T) {
+		repo := newRepo(t)
+		run := func(stdin string, args ...string) (int, string, string) {
+			return execCLI(stdin, append([]string{"--root", repo.Root}, args...)...)
+		}
+		for _, payload := range []string{
+			`{"tool_name":"Write","tool_input":{"file_path":"/tmp/x.txt","content":"a"}}`,
+			`{"tool_name":"Edit","tool_input":{"file_path":"/private/tmp/ivtest.go","old_string":"a","new_string":"b"}}`,
+			`{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"/tmp/nb.ipynb"}}`,
+			`{"tool_name":"write_file","tool_input":{"Path":"/tmp/a.txt"}}`,
+		} {
+			code, _, errOut := run(payload, "hook", "agent-guard")
+			if code != 2 || !strings.Contains(errOut, "[BLOCKED]") || !strings.Contains(errOut, "dev_temp/") {
+				t.Errorf("原生文件工具写 /tmp 应返回 exit 2 并提示 dev_temp/: payload=%s got=(%d, %q)", payload, code, errOut)
+			}
+		}
+		// 仓库内 dev_temp/ 合法路径放行（exit 0）
+		if code, _, errOut := run(`{"tool_name":"Write","tool_input":{"file_path":"dev_temp/ivtest.go"}}`, "hook", "agent-guard"); code != 0 || errOut != "" {
+			t.Errorf("写仓库 dev_temp/ 应放行 (0): (%d, %q)", code, errOut)
+		}
+	})
+
+	t.Run("handoff claim CLI 与 worktree 隔离绑定及用法校验", func(t *testing.T) {
+		repo := newRepo(t)
+		repo.Git(t, "config", "user.name", "exdevai-test")
+		repo.Git(t, "config", "user.email", "exdevai-test@example.invalid")
+		run := func(args ...string) (int, string, string) {
+			return execCLI("", append([]string{"--root", repo.Root}, args...)...)
+		}
+		if code, _, errOut := run("handoff", "new", "c-001", "--write", "cmd/**"); code != 0 {
+			t.Fatalf("new c-001 失败: (%d, %q)", code, errOut)
+		}
+		if code, _, errOut := run("handoff", "new", "c-002", "--write", "docs/**"); code != 0 {
+			t.Fatalf("new c-002 失败: (%d, %q)", code, errOut)
+		}
+		repo.Commit(t, "issue tickets", "handoffs/active/c-001.md", "handoffs/active/c-002.md")
+
+		// 用法错误一律返回 exit 2
+		for _, badArgs := range [][]string{
+			{"handoff", "claim"},
+			{"handoff", "claim", "c-001", "extra"},
+			{"handoff", "claim", "c-001", "--branch", "work/x"},
+			{"handoff", "claim", "c-001", "--worktree="},
+			{"handoff", "claim", "c-001", "--commit=yes"},
+			{"handoff", "claim", "c-001", "--unknown"},
+		} {
+			if code, _, errOut := run(badArgs...); code != 2 || !strings.HasPrefix(errOut, "[ERROR]") {
+				t.Errorf("%v 应报用法错误 exit 2，实际 (%d, %q)", badArgs, code, errOut)
+			}
+		}
+
+		// --worktree 写在 <id> 之前（不带目录走默认 dev_temp/worktrees/c-001）+ --commit
+		if code, out, errOut := run("handoff", "claim", "--worktree", "--owner", "ai-1", "--commit", "c-001"); code != 0 || errOut != "" || !strings.Contains(out, "dev_temp/worktrees/c-001") {
+			t.Fatalf("claim c-001 --worktree 失败: (%d, %q, %q)", code, out, errOut)
+		}
+		// --worktree=<dir> + --branch + --commit
+		if code, out, errOut := run("handoff", "claim", "c-002", "--worktree=dev_temp/worktrees/c2", "--branch", "feat/c2", "--commit"); code != 0 || errOut != "" || !strings.Contains(out, "feat/c2") {
+			t.Fatalf("claim c-002 --worktree=dir 失败: (%d, %q, %q)", code, out, errOut)
+		}
+
+		// 在 worktree 1 中运行 scope 与 hook pre-commit（不传 EXDEVAI_TICKET）
+		wt1 := filepath.Join(repo.Root, "dev_temp", "worktrees", "c-001")
+		if code, out, errOut := execCLI("", "--root", wt1, "scope"); code != 0 || !strings.Contains(out, "工单 c-001") {
+			t.Fatalf("wt1 scope 应自动选中 c-001: (%d, %q, %q)", code, out, errOut)
+		}
+		if code, out, errOut := execCLI("", "--root", wt1, "handoff", "close", "c-001"); code != 0 || !strings.Contains(out, "已清理当前工作树工单绑定: c-001") {
+			t.Fatalf("wt1 close 应自动清理绑定: (%d, %q, %q)", code, out, errOut)
+		}
+	})
+
+	t.Run("no-manual-path-concat 与 [rules.<name>] 目录过滤通过 CLI check 生效", func(t *testing.T) {
+		repo := newRepo(t)
+		repo.Write(t, "exdevai.toml", `
+[guards]
+rules = ["no-manual-path-concat"]
+
+[rules.no-manual-path-concat]
+exclude = ["legacy/**"]
+`)
+		repo.Write(t, "legacy/old.go", "package legacy\nimport \"os\"\nfunc f() { os.ReadFile(\"a/b\") }\n")
+		repo.Write(t, "src/ok.go", "package src\nimport (\"os\"; \"path/filepath\")\nfunc f(d string) { os.ReadFile(filepath.Join(d, \"b\")) }\n")
+		repo.Commit(t, "seed", "exdevai.toml", "legacy/old.go", "src/ok.go")
+		if code, out, errOut := execCLI("", "--root", repo.Root, "check"); code != 0 || errOut != "" {
+			t.Fatalf("排除 legacy/** 后 check 应通过: (%d, %q, %q)", code, out, errOut)
+		}
+		repo.Write(t, "src/bad.go", "package src\nimport \"os\"\nfunc g(d string) { os.ReadFile(d + \"/x\") }\n")
+		repo.Add(t, "src/bad.go")
+		if code, out, _ := execCLI("", "--root", repo.Root, "check"); code != 1 || !strings.Contains(out, "[FAIL] no-manual-path-concat: src/bad.go:3:") {
+			t.Fatalf("src/bad.go 违规应返回 1: (%d, %q)", code, out)
+		}
+	})
+
+	t.Run("sync --skill 同步新版内置 SKILL.md", func(t *testing.T) {
+		repo := newRepo(t)
+		if code, out, errOut := execCLI("", "--root", repo.Root, "sync", "--skill"); code != 0 || errOut != "" || !strings.Contains(out, "SKILL.md") {
+			t.Fatalf("sync --skill 失败: (%d, %q, %q)", code, out, errOut)
+		}
+		got := repo.Read(t, ".agents/skills/exdevai/SKILL.md")
+		if !strings.Contains(got, "exdevai handoff claim") || !strings.Contains(got, "no-manual-path-concat") {
+			t.Errorf("sync --skill 落盘内容缺少 v0.5.3 新指引:\n%s", got)
+		}
+	})
+}

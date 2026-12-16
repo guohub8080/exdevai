@@ -137,16 +137,19 @@ steps = [
 6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
    - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB）；命中 `guards.rules_exclude` 任一 glob 的路径不参与文件扫描类规则（`git-lf` 直接检查根 `.gitattributes` 工作区文件，不受 `rules_exclude` 影响）。
    - 默认每条规则最多打印 50 处命中并附 `共 N 处命中` 汇总；传入 `--all-hits` 时输出全部命中不截断（便于存量摸底与清扫）。
-   - 17 条内置规则（每条均可独立勾选，并支持通过 `[rules.<name>]` 为单条规则配置 `include` / `exclude` 或探测 `url`）：
+   - 22 条内置规则（每条均可独立勾选，并支持通过 `[rules.<name>]` 为单条规则配置 `include` / `exclude` 或探测 `url`）：
      - 通用 / 语言基础（5 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
      - TypeScript / JavaScript 代码约束（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。
      - TypeScript 包发包规范与可选本地 Verdaccio 探测（5 条，**仅用于 TypeScript npm 包开发，WebView / Web 应用不启用**）：
        - 3 条原子静态规则可按需单选：`ts-pkg-no-publish-registry`（禁非 private `package.json` 写死 `publishConfig.registry`）、`ts-pkg-no-npmrc-registry`（禁仓库 `.npmrc` 提交凭据或写死私有/本地源）、`ts-pkg-no-link`（禁 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 提交跨仓 `link:` 依赖）；
        - 1 条组合静态规则：`ts-pkg-verdaccio`（一键等价以上 3 条，`--preset ts-pkg` 默认启用）；
        - 1 条实时探测规则：`ts-pkg-verdaccio-probe`（按项目自选；本机实测 `GET <url>/-/ping` 与 `~/.npmrc` 路由/认证，默认 `http://127.0.0.1:4873`，`CI=true`/`GITHUB_ACTIONS=true` 自动跳过）。
+     - 禁手拼宿主文件路径规则族（5 条，仅检查宿主文件系统 I/O 调用点的路径实参，跳过注释与非路径参数，行内 `exdevai:allow-path` 豁免，全部支持 `[rules.<name>]` `include`/`exclude`）：
+       - 4 条语言原子规则（各语言 `--preset` 新建模板时自动勾选）：`go-path-stdlib`（`.go` `os.*` / `filepath.{Walk,WalkDir}`，改用 `filepath.Join` / `path.Join`）、`py-path-stdlib`（`.py` `open` / `os.*`，改用 `pathlib.Path` / `os.path.join`）、`rust-path-stdlib`（`.rs` `fs::*` / `File::{open,create}`，改用 `Path::new(...).join(...)` / `PathBuf`）、`ts-path-stdlib`（`.ts/.tsx/.js/.mjs/.cjs` 等 `fs.*` / `fsPromises.*`，改用 `path.join` / `path.resolve`）；
+       - 1 条聚合规则：`no-manual-path-concat`（一键等价以上 4 条原子规则）。
 
 ### 3. `exdevai scope [ticket-id-or-path] [--commits sha1,sha2]`
-- 位置参数与 `EXDEVAI_TICKET` 均支持**工单 id 或路径**；若省略：自动在 `handoffs/active/*.md` 中寻找 `status == IN_PROGRESS` 的工单——恰好 1 张时自动选中；0 张时打印 `[INFO]` 并返回 `0`（方便 `pre-commit` 无活跃工单时放行）；多于 1 张时返回 `2` 并提示显式指定工单或设置 `EXDEVAI_TICKET`。
+- 目标工单解析优先级：`1. 显式位置参数（仅 scope）` > `2. EXDEVAI_TICKET 环境变量` > `3. 当前 git-dir/exdevai_ticket 绑定文件（校验对应活跃工单存在且处于 IN_PROGRESS / PARTIAL_VERIFIED）` > `4. 仓库内唯一一张 IN_PROGRESS 工单`。均无命中时打印 `[INFO]` 并返回 `0`；多于 1 张且未通过前三级指定时返回 `2`。
 - 读取工单 `base_commit` 与 `writable_paths`（全部按 POSIX `/` 编译 glob）：
   - 未传 `--commits`：改动集合 = `git diff --name-only -z --no-renames <base_commit>..HEAD` ∪ `git status --porcelain=v1 -z -uall`（重命名/复制记录两侧路径均纳入）；
   - 传入 `--commits`：逐个验证 commit 存在后用 `git diff-tree --no-commit-id --name-only -r -m --root -z <sha>` 汇总 ∪ `git status --porcelain=v1 -z -uall`。
@@ -166,23 +169,26 @@ steps = [
   - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
 - 诚实边界：`verify` 无法在驱动层硬切 GPU 算力百分比或控制内存 OOM，也无法接管绕过 `verify` 的裸命令或 IDE 后台语言服务器（如 `rust-analyzer`），这类宿主配置由 `SKILL.md` 指引 AI 结合 `knowledgebase` 提示用户按需设置。
 
-### 5. `exdevai handoff <status|new|close|sync-base>`
+### 5. `exdevai handoff <status|new|claim|close|sync-base>`
 - `exdevai handoff status`：表格打印 `handoffs/active/*.md` 的 `id | status | owner | platforms | writable_paths`（若任一活跃工单声明了 `depends_on`，追加 `depends_on` 列展示 `READY (...)` / `WAIT (...)` 就绪度）；为空时打印 `[INFO] 无活跃工单`。
 - `exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>]`：基于内置模板在 `handoffs/active/<id>.md` 生成新工单（自动填入当前 `HEAD` 短 SHA 为 `base_commit`，`status: OPEN`，可选写入 `depends_on`）；若已存在返回 `2`。
-- `exdevai handoff close <id-or-path> [--refresh-dependents]`：校验工单存在于 `handoffs/active/`，将 frontmatter 的 `status` 改为 `CLOSED`，移动到 `handoffs/archive/<basename>`（保留全部 ORDER 与 RECEIPT 正文）；传入 `--refresh-dependents` 时同步把依赖本单的 `OPEN`/`DRAFT` 下游工单 `base_commit` 刷新为当前 `HEAD`（未传时若有下游待开工工单则打印 `[INFO]` 提示）。
+- `exdevai handoff claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit]`：校验工单处于 `OPEN`（`DRAFT` 报错提示先置 `OPEN`）且 `depends_on` 已就绪；带 `--worktree` 时默认在 `dev_temp/worktrees/<id>` 建分支 `work/<id>`（可自定义目录与 `--branch`）；将目标工作树私有 `git-dir/exdevai_ticket` 绑定为该工单 `id`，原地更新 frontmatter（`status: IN_PROGRESS`、可选 `owner`、`base_commit` 刷新为认领前 `HEAD` 短 SHA，严禁触碰 `## 1. ORDER` 正文）；带 `--commit` 时仅暂存该工单并生成规范认领提交。
+- `exdevai handoff close <id-or-path> [--refresh-dependents]`：校验工单存在于 `handoffs/active/`，将 frontmatter 的 `status` 改为 `CLOSED`，移动到 `handoffs/archive/<basename>`（保留全部 ORDER 与 RECEIPT 正文）；若当前 `git-dir/exdevai_ticket` 指向该已结工单则顺带清理绑定文件；传入 `--refresh-dependents` 时同步把依赖本单的 `OPEN`/`DRAFT` 下游工单 `base_commit` 刷新为当前 `HEAD`（未传时若有下游待开工工单则打印 `[INFO]` 提示）。
 - `exdevai handoff sync-base [<id-or-path> | --all]`：将指定活跃工单（或 `--all` 时全部 `OPEN`/`DRAFT` 活跃工单）的 `base_commit` 原地刷新为当前 `HEAD` 短 SHA，其余字节逐字节保留。
 
 ### 6. `exdevai hook <pre-commit|pre-push|agent-guard>`
 - `hook pre-commit`：
   1. 运行 `exdevai check`（不通过直接 `exit 1`）；
-  2. 检查是否存在唯一 `IN_PROGRESS` 活跃工单（或 `EXDEVAI_TICKET` 环境变量指定的工单）；若存在，仅校验**已暂存文件**（`git diff --cached --name-only -z --no-renames`）是否全部落在 `writable_paths`（+ 工单自身）内，越界则打印 `[BLOCKED]` 并 `exit 1`！（注：`check` 第 3 项对 `OPEN`/`IN_PROGRESS`/`PARTIAL_VERIFIED` 均做写锁不相交检查以防发单撞车，而 `pre-commit` 仅在工单进入 `IN_PROGRESS` 后锁暂存区，允许 Planner 在仅有 `OPEN` 单时做非施工提交。）
+  2. 按优先级（`EXDEVAI_TICKET` > `git-dir/exdevai_ticket` 绑定 > 唯一 `IN_PROGRESS` 活跃工单）解析目标工单；若命中，仅校验**已暂存文件**（`git diff --cached --name-only -z --no-renames`）是否全部落在 `writable_paths`（+ 工单自身）内，越界则打印 `[BLOCKED]` 并 `exit 1`！（注：`check` 第 3 项对 `OPEN`/`IN_PROGRESS`/`PARTIAL_VERIFIED` 均做写锁不相交检查以防发单撞车，而 `pre-commit` 仅在工单进入 `IN_PROGRESS` 后锁暂存区，允许 Planner 在仅有 `OPEN` 单时做非施工提交。）
 - `hook pre-push`：
   - 当 `guards.block_ai_push == true` 且环境变量 `EXDEVAI_ALLOW_PUSH != "1"` 时，向 stderr 打印 `[BLOCKED] 禁止 AI 执行 git push（人类推送请设置 EXDEVAI_ALLOW_PUSH=1 或加 --no-verify）` 并 `exit 1`；否则 `exit 0`。
 - `hook agent-guard`（面向 AI Agent `PreToolUse`）：
   - 从 stdin 读取 JSON（宽容解析，兼容多种 Agent 字段形态；若事件 JSON 自带 `cwd`，以其作为相对路径基准）：
     - 提取 `tool_name`（或 `tool`）与 `tool_input`（或 `input` / `arguments`）；
-    - **只读工具豁免**：`Read` / `ReadFile` / `Grep` / `Glob` / `LS` 等只读工具不落盘，不触发写锁拦截；
-    - **写文件类工具**（识别常见路径键：`path`、`file_path`、`Path`、`target_file`、`TargetFile`，以及 `apply_patch` 类自由文本补丁中的目标路径）：当存在活跃写锁（`EXDEVAI_TICKET` 或唯一 `IN_PROGRESS` 工单）时，将目标路径转为相对仓库根的 POSIX 路径（仓库内路径若不在 `writable_paths` 且不是工单自身 → stderr 打印 `[BLOCKED] 路径越过工单写锁: <path>` 并 **`exit 2`**）；
+    - **只读工具豁免**：`Read` / `ReadFile` / `Grep` / `Glob` / `LS` / `NotebookRead` 等只读工具不落盘，不触发写锁与 `/tmp` 拦截；
+    - **写文件类工具**（递归提取常见路径键：`file_path`、`filepath`、`path`、`Path`、`target_file`、`TargetFile`、`notebook_path`、`destination`，以及 `apply_patch` 类自由文本补丁中的目标路径）：
+      - 若 `guards.block_tmp_paths` 开启，路径归一化（展开 `/tmp` ↔ `/private/tmp` 与 `$TMPDIR` 系统临时目录，排除当前仓库 `dev_temp/` 内合法路径）后命中系统临时目录 → stderr 打印 `[BLOCKED]`（提示改写仓库内 `dev_temp/`）并 **`exit 2`**；
+      - 当存在活跃写锁（`EXDEVAI_TICKET` > `git-dir/exdevai_ticket` 绑定 > 唯一 `IN_PROGRESS` 工单）时，将目标路径转为相对仓库根的 POSIX 路径（仓库内路径若不在 `writable_paths` 且不是工单自身 → stderr 打印 `[BLOCKED] 路径越过工单写锁: <path>` 并 **`exit 2`**）；
     - **命令执行类工具**（识别常见命令键：`command`、`CommandLine`、`cmd`）：
       - 若 `guards.block_ai_push` 开启且命中 `git push`（忽略引号内字面量与注释，递归解析 `sh -c`/`eval`）且 `EXDEVAI_ALLOW_PUSH != "1"` → stderr `[BLOCKED]` + **`exit 2`**；
       - 若 `guards.block_tmp_paths` 开启，采用 fail-closed：除 `cat`/`ls`/`grep`/`find` 等纯读命令外，任何引用 `/tmp` 或 `/private/tmp` 的命令一律拦截 → stderr `[BLOCKED]` + **`exit 2`**；

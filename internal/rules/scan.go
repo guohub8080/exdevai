@@ -40,6 +40,16 @@ func check(name, root string, files []string, rc RuleConfig, out io.Writer) ([]F
 		return checkTSPkgVerdaccio(root, files)
 	case "ts-pkg-verdaccio-probe":
 		return checkTSPkgVerdaccioProbe(rc, out)
+	case "go-path-stdlib":
+		return checkGoPathStdlib(root, files)
+	case "py-path-stdlib":
+		return checkPyPathStdlib(root, files)
+	case "rust-path-stdlib":
+		return checkRustPathStdlib(root, files)
+	case "ts-path-stdlib":
+		return checkTSPathStdlib(root, files)
+	case "no-manual-path-concat":
+		return checkNoManualPathConcat(root, files)
 	}
 	if isTSRule(name) {
 		return checkTS(name, root, files)

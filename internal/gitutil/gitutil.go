@@ -124,6 +124,48 @@ func IsRepo(root string) (bool, error) {
 	return code == 0, nil
 }
 
+// GitDir 返回仓库（或当前 worktree）私有 git 目录的绝对路径：
+// 主仓下为 <root>/.git，worktree 下为 <main>/.git/worktrees/<name>。
+func GitDir(root string) (string, error) {
+	out, err := New(root).Output("rev-parse", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	dir := strings.TrimSpace(string(out))
+	if dir == "" {
+		return "", errors.New("git rev-parse --git-dir 返回空路径")
+	}
+	p := filepath.FromSlash(dir)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// WorktreeAdd 基于当前 HEAD 创建新分支 branch 并检出到目录 dir。
+func WorktreeAdd(root, dir, branch string) error {
+	_, err := New(root).Output("worktree", "add", "-b", branch, dir, "HEAD")
+	return err
+}
+
+// AddPaths 显式暂存指定路径列表。
+func AddPaths(root string, paths ...string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	args := append([]string{"add", "--"}, paths...)
+	_, err := New(root).Output(args...)
+	return err
+}
+
+// CommitOnly 仅提交指定路径集合，不夹带暂存区中其他无关改动。
+func CommitOnly(root, message string, paths ...string) error {
+	args := []string{"commit", "-m", message, "--"}
+	args = append(args, paths...)
+	_, err := New(root).Output(args...)
+	return err
+}
+
 // CommitExists 报告 SHA 是否指向仓库中存在的 commit。
 func CommitExists(root, sha string) (bool, error) {
 	_, code, err := New(root).Exit("cat-file", "-e", sha+"^{commit}")

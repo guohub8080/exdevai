@@ -60,6 +60,8 @@ func TestRegistry(t *testing.T) {
 		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
 		"ts-pkg-no-publish-registry", "ts-pkg-no-npmrc-registry", "ts-pkg-no-link",
 		"ts-pkg-verdaccio", "ts-pkg-verdaccio-probe",
+		"go-path-stdlib", "py-path-stdlib", "rust-path-stdlib", "ts-path-stdlib",
+		"no-manual-path-concat",
 	}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Names() = %v, 期望 %v", got, want)

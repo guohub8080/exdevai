@@ -429,6 +429,7 @@ func TestInitPresetTS(t *testing.T) {
 		"git-lf", "no-tracked-bin", "no-tmp-hardcode",
 		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
 		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+		"ts-path-stdlib",
 	}
 	if !reflect.DeepEqual(cfg.Guards.Rules, wantRules) {
 		t.Errorf("Guards.Rules = %v, 期望 %v", cfg.Guards.Rules, wantRules)
@@ -488,7 +489,7 @@ func TestInitPresetTSPkg(t *testing.T) {
 		"git-lf", "no-tracked-bin", "no-tmp-hardcode",
 		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
 		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
-		"ts-pkg-verdaccio",
+		"ts-path-stdlib", "ts-pkg-verdaccio",
 	}
 	if !reflect.DeepEqual(cfg.Guards.Rules, wantRules) {
 		t.Errorf("ts-pkg Guards.Rules = %v, 期望 %v", cfg.Guards.Rules, wantRules)
@@ -524,9 +525,10 @@ func TestInitPresetMulti(t *testing.T) {
 		t.Errorf("rust,ts targets = %q", got)
 	}
 	wantRustTS := []string{
-		"git-lf", "no-tracked-bin", "no-tmp-hardcode", "rust-no-unwrap",
+		"git-lf", "no-tracked-bin", "no-tmp-hardcode", "rust-no-unwrap", "rust-path-stdlib",
 		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
 		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
+		"ts-path-stdlib",
 	}
 	if !reflect.DeepEqual(cfg.Guards.Rules, wantRustTS) {
 		t.Errorf("rust,ts rules = %v, 期望 %v", cfg.Guards.Rules, wantRustTS)
@@ -549,7 +551,7 @@ func TestInitPresetMulti(t *testing.T) {
 	if got := strings.Join(cfg2.TargetNames(), ","); got != "docs,go,py" {
 		t.Errorf("go,py targets = %q", got)
 	}
-	if want := []string{"git-lf", "no-tracked-bin", "no-tmp-hardcode", "py-utf8"}; !reflect.DeepEqual(cfg2.Guards.Rules, want) {
+	if want := []string{"git-lf", "no-tracked-bin", "no-tmp-hardcode", "go-path-stdlib", "py-utf8", "py-path-stdlib"}; !reflect.DeepEqual(cfg2.Guards.Rules, want) {
 		t.Errorf("go,py rules = %v, 期望 %v", cfg2.Guards.Rules, want)
 	}
 	if _, err := os.Stat(filepath.Join(root2, "eslint.config.js")); !errors.Is(err, fs.ErrNotExist) {

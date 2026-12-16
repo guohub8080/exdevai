@@ -25,7 +25,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.5.2"
+const Version = "0.5.3"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -49,8 +49,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   verify <target> [--dir <subdir>] [-- <cmd> [args...]]
         执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码（自动叠加未入库的 dev_temp/exdevai.local.toml 本机环境覆盖）；
         传入 -- <cmd...> 时借用该目标的 lock / lock_timeout / low_priority / timeout / prepend_path / env 执行单条临时命令
-  handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] [--depends a,b] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]
-        工单状态机：列表（含 depends_on 就绪度） / 签发 / 归档 / 刷新 base_commit
+  handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] [--depends a,b] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]
+        工单状态机：列表（含 depends_on 就绪度） / 签发 / 认领（按 worktree 绑定 git-dir/exdevai_ticket） / 归档 / 刷新 base_commit
   hook pre-commit | pre-push | agent-guard
         硬拦截钩子：暂存区写锁 / 禁止 AI git push / Agent PreToolUse 守卫
   knowledgebase index | search | show | add | inbox | publish | pull
@@ -73,7 +73,7 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   2 用法、配置或环境错误（hook agent-guard 的拦截固定为 2，原因见 stderr）
 
 环境变量:
-  EXDEVAI_TICKET=<id 或路径>   写锁指向的工单（存在多张 IN_PROGRESS 工单时必须指定）
+  EXDEVAI_TICKET=<id 或路径>   写锁指向的工单（优先于 worktree 本地 exdevai_ticket 绑定；未绑定且多张 IN_PROGRESS 时必须指定）
   EXDEVAI_ALLOW_PUSH=1         人类放行 git push（pre-push 与 agent-guard 共用）
   EXDEVAI_KNOWLEDGEBASE_DIR=<dir>
                                个人填坑库根目录（默认 ~/.exdevai/knowledgebase）
@@ -91,7 +91,7 @@ var commandUsage = map[string]string{
 	"check":   "用法: exdevai check [--no-strict-size] [--all-hits]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
-	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]",
+	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
 		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>> | " +
@@ -351,6 +351,103 @@ func parseOptions(usage string, args []string, options []option) (map[string]str
 
 func flagOn(values map[string]string, name string) bool { return values[name] == "true" }
 
+// parseClaimArgs 解析 handoff claim 的参数，支持可选值标志 --worktree [<dir>] 与 --worktree=<dir>。
+func parseClaimArgs(usage string, args []string) (handoff.ClaimOptions, error) {
+	var opts handoff.ClaimOptions
+	var positional []string
+	hasAnotherPositionalAfter := func(idx int) bool {
+		for j := idx + 1; j < len(args); j++ {
+			a := args[j]
+			if a == "--" {
+				return j+1 < len(args)
+			}
+			if a == "-" || !strings.HasPrefix(a, "-") {
+				return true
+			}
+			name, _, hasInline := strings.Cut(strings.TrimLeft(a, "-"), "=")
+			if (name == "owner" || name == "branch") && !hasInline {
+				j++
+			}
+		}
+		return false
+	}
+	consumeValue := func(name, inline string, hasInline bool, i int) (string, int, error) {
+		val := inline
+		if !hasInline {
+			if i+1 >= len(args) {
+				return "", i, fmt.Errorf("选项 --%s 需要一个值（%s）", name, usage)
+			}
+			i++
+			val = args[i]
+		}
+		if strings.TrimSpace(val) == "" {
+			return "", i, fmt.Errorf("选项 --%s 需要一个非空值（%s）", name, usage)
+		}
+		return val, i, nil
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			positional = append(positional, a)
+			continue
+		}
+		name, inline, hasInline := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		switch name {
+		case "owner":
+			val, nextI, err := consumeValue(name, inline, hasInline, i)
+			if err != nil {
+				return opts, err
+			}
+			opts.Owner = val
+			i = nextI
+		case "branch":
+			val, nextI, err := consumeValue(name, inline, hasInline, i)
+			if err != nil {
+				return opts, err
+			}
+			opts.Branch = val
+			i = nextI
+		case "commit":
+			if hasInline {
+				return opts, fmt.Errorf("选项 --commit 不接受值（%s）", usage)
+			}
+			opts.Commit = true
+		case "worktree":
+			opts.Worktree = true
+			if hasInline {
+				if strings.TrimSpace(inline) == "" {
+					return opts, fmt.Errorf("选项 --worktree 需要一个非空目录值（使用默认目录请省略 =，%s）", usage)
+				}
+				opts.Dir = inline
+				continue
+			}
+			if i+1 < len(args) && (args[i+1] == "-" || !strings.HasPrefix(args[i+1], "-")) {
+				if len(positional) > 0 || hasAnotherPositionalAfter(i+1) {
+					if strings.TrimSpace(args[i+1]) == "" {
+						return opts, fmt.Errorf("选项 --worktree 需要一个非空目录值（%s）", usage)
+					}
+					i++
+					opts.Dir = args[i]
+				}
+			}
+		default:
+			return opts, fmt.Errorf("未知选项 %s（%s）", a, usage)
+		}
+	}
+	if len(positional) != 1 {
+		return opts, errors.New(usage)
+	}
+	if opts.Branch != "" && !opts.Worktree {
+		return opts, fmt.Errorf("--branch 仅在与 --worktree 联用时有效（%s）", usage)
+	}
+	opts.Ref = positional[0]
+	return opts, nil
+}
+
 // boolCode 把通过/不通过映射为退出码 0 / 1。
 func boolCode(ok bool) int {
 	if ok {
@@ -537,6 +634,13 @@ func (c *cli) cmdHandoff(args []string) int {
 			Write:     handoff.SplitList(values["write"]),
 			Depends:   handoff.SplitList(values["depends"]),
 		}, c.stdout)
+	case "claim":
+		usage := "用法: exdevai handoff claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit]"
+		opts, perr := parseClaimArgs(usage, rest)
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		err = handoff.Claim(c.root, opts, c.stdout)
 	case "close":
 		usage := "用法: exdevai handoff close <id-or-path> [--refresh-dependents]"
 		values, positional, perr := parseOptions(usage, rest, []option{{name: "refresh-dependents", boolean: true}})
