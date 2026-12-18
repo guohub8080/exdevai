@@ -132,6 +132,10 @@ var registry = []Rule{
 		Name:        "no-manual-path-concat",
 		Description: "禁手拼宿主文件路径聚合规则（等价以上 4 条原子规则：go/py/rust/ts-path-stdlib；行内 exdevai:allow-path 豁免）",
 	},
+	{
+		Name:        "no-unfinished-stub",
+		Description: "禁提交未实现代码占位（Rust todo!/unimplemented!、Go panic(\"TODO/not implemented\")、Python raise NotImplementedError、TS/JS throw new Error(\"TODO/not implemented\")；排除测试文件，行内 exdevai:allow-stub 豁免）",
+	},
 }
 
 // All 按固定顺序返回全部内置规则的副本。

@@ -1,9 +1,11 @@
-// Package handoff 实现工单状态机命令：status（列表）、new（基于内置模板签发）、
-// claim（认领并按 worktree 绑定）、close（归档）与 sync-base（刷新活跃工单的 base_commit）。
+// Package handoff 实现工单状态机与并行协调命令：status（列表/JSON）、next（可并行就绪集）、
+// new（基于内置模板签发）、claim（认领并按 worktree 绑定）、doctor（烂尾/僵死/孤儿体检）、
+// abort（安全回收）、close（归档与下游解锁）与 sync-base（刷新活跃工单的 base_commit）。
 package handoff
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/guohub8080/exdevai/internal/frontmatter"
 	"github.com/guohub8080/exdevai/internal/gitutil"
@@ -53,6 +56,41 @@ type ClaimOptions struct {
 // CloseOptions 是 exdevai handoff close 的选项。
 type CloseOptions struct {
 	RefreshDependents bool // 归档后将依赖本工单的 OPEN/DRAFT 下游工单 base_commit 刷新为当前 HEAD
+	UnlockDependents  bool // 归档后将全部前置依赖已清零且写锁不冲突的 DRAFT 下游工单自动翻为 OPEN（并刷新 base_commit）
+}
+
+// StatusOptions 是 exdevai handoff status 的选项。
+type StatusOptions struct {
+	Stale time.Duration // IN_PROGRESS 僵死阈值（<= 0 时默认 DefaultStaleThreshold = 2h）
+	JSON  bool          // 输出机读 JSON（含 worktree / dirty / ahead / stale 与孤儿清单）
+	Now   time.Time     // 可选：测试注入当前时间
+}
+
+// StatusTicket 是 handoff status --json 中的单张工单记录。
+type StatusTicket struct {
+	ID            string   `json:"id"`
+	Path          string   `json:"path"`
+	Status        string   `json:"status"`
+	Owner         string   `json:"owner"`
+	BaseCommit    string   `json:"base_commit"`
+	Platforms     []string `json:"platforms_required"`
+	WritablePaths []string `json:"writable_paths"`
+	DependsOn     []string `json:"depends_on"`
+	Ready         bool     `json:"ready"`
+	WaitingOn     []string `json:"waiting_on"`
+	Worktree      string   `json:"worktree,omitempty"`
+	Branch        string   `json:"branch,omitempty"`
+	Dirty         bool     `json:"dirty"`
+	Ahead         int      `json:"ahead"`
+	Stale         bool     `json:"stale"`
+	LastActivity  string   `json:"last_activity,omitempty"`
+}
+
+// StatusReport 是 handoff status --json 的顶层输出。
+type StatusReport struct {
+	Tickets         []StatusTicket `json:"tickets"`
+	OrphanWorktrees []string       `json:"orphan_worktrees"`
+	OrphanBranches  []string       `json:"orphan_branches"`
 }
 
 // SplitList 把逗号分隔的列表参数拆成去空白、去空项的切片。
@@ -69,44 +107,139 @@ func SplitList(s string) []string {
 // Status 表格打印 handoffs/active/ 下的工单；没有工单时打印 [INFO]。
 // 若任一活跃工单声明了 depends_on，则追加 depends_on 列展示就绪状态（READY / WAIT）。
 func Status(root string, out io.Writer) error {
-	tickets, err := governance.ActiveTickets(root)
+	return StatusWithOptions(root, StatusOptions{}, out)
+}
+
+// StatusWithOptions 支持 --stale 与 --json，并在存在关联 worktree 或僵死告警时展示实时健康列。
+func StatusWithOptions(root string, opts StatusOptions, out io.Writer) error {
+	st, err := loadWorkspaceState(root, opts.Stale, opts.Now)
 	if err != nil {
 		return err
 	}
-	if len(tickets) == 0 {
+	if opts.JSON {
+		report := StatusReport{
+			Tickets:         make([]StatusTicket, 0, len(st.Tickets)),
+			OrphanWorktrees: make([]string, 0, len(st.OrphanWorktrees)),
+			OrphanBranches:  nonNilStrings(st.OrphanBranches),
+		}
+		for _, ow := range st.OrphanWorktrees {
+			report.OrphanWorktrees = append(report.OrphanWorktrees, ow.Display)
+		}
+		for _, v := range st.Tickets {
+			tk := v.LiveTicket
+			item := StatusTicket{
+				ID:            v.MainTicket.ID,
+				Path:          v.File.Rel,
+				Status:        string(tk.Status),
+				Owner:         tk.Owner,
+				BaseCommit:    tk.BaseCommit,
+				Platforms:     nonNilStrings(tk.Platforms),
+				WritablePaths: nonNilStrings(tk.WritablePaths),
+				DependsOn:     nonNilStrings(tk.DependsOn),
+				Ready:         v.Ready,
+				WaitingOn:     nonNilStrings(v.WaitingOn),
+				Worktree:      v.WorktreeDisplay,
+				Branch:        v.Branch,
+				Dirty:         len(v.DirtyFiles) > 0,
+				Ahead:         v.Ahead,
+				Stale:         v.Stale,
+			}
+			if !v.LastActivity.IsZero() {
+				item.LastActivity = v.LastActivity.UTC().Format(time.RFC3339)
+			}
+			report.Tickets = append(report.Tickets, item)
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	if len(st.Tickets) == 0 {
 		fmt.Fprintln(out, "[INFO] 无活跃工单")
+		if len(st.OrphanWorktrees) > 0 || len(st.OrphanBranches) > 0 {
+			fmt.Fprintf(out, "[INFO] 检测到 %d 个孤儿 worktree、%d 个孤儿分支（运行 exdevai handoff doctor 查看详情）\n",
+				len(st.OrphanWorktrees), len(st.OrphanBranches))
+		}
 		return nil
 	}
-	activeStatus := make(map[string]frontmatter.Status, len(tickets))
+
 	hasDepends := false
-	for _, tf := range tickets {
-		if err := tf.Load(); err != nil {
-			return fmt.Errorf("工单 %s: %w", tf.Rel, err)
-		}
-		activeStatus[tf.T.ID] = tf.T.Status
-		if len(tf.T.DependsOn) > 0 {
+	hasHealth := st.HasWorktrees
+	for _, v := range st.Tickets {
+		if len(v.LiveTicket.DependsOn) > 0 {
 			hasDepends = true
 		}
+		if v.Stale {
+			hasHealth = true
+		}
 	}
-	if !hasDepends {
+
+	switch {
+	case !hasDepends && !hasHealth:
 		fmt.Fprintln(out, "| id | status | owner | platforms | writable_paths |")
 		fmt.Fprintln(out, "|---|---|---|---|---|")
-		for _, tf := range tickets {
-			t := tf.T
+		for _, v := range st.Tickets {
+			t := v.LiveTicket
 			fmt.Fprintf(out, "| %s | %s | %s | %s | %s |\n", t.ID, t.Status, t.Owner, strings.Join(t.Platforms, ","), strings.Join(t.WritablePaths, ", "))
 		}
-		return nil
+	case hasDepends && !hasHealth:
+		fmt.Fprintln(out, "| id | status | owner | platforms | writable_paths | depends_on |")
+		fmt.Fprintln(out, "|---|---|---|---|---|---|")
+		for _, v := range st.Tickets {
+			t := v.LiveTicket
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n",
+				t.ID, t.Status, t.Owner, strings.Join(t.Platforms, ","), strings.Join(t.WritablePaths, ", "),
+				formatDepends(t.DependsOn, st.ActiveStatus, st.Archived))
+		}
+	case !hasDepends && hasHealth:
+		fmt.Fprintln(out, "| id | status | owner | platforms | writable_paths | health |")
+		fmt.Fprintln(out, "|---|---|---|---|---|---|")
+		for _, v := range st.Tickets {
+			t := v.LiveTicket
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n",
+				t.ID, t.Status, t.Owner, strings.Join(t.Platforms, ","), strings.Join(t.WritablePaths, ", "),
+				formatTicketHealth(st, v))
+		}
+	default:
+		fmt.Fprintln(out, "| id | status | owner | platforms | writable_paths | depends_on | health |")
+		fmt.Fprintln(out, "|---|---|---|---|---|---|---|")
+		for _, v := range st.Tickets {
+			t := v.LiveTicket
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
+				t.ID, t.Status, t.Owner, strings.Join(t.Platforms, ","), strings.Join(t.WritablePaths, ", "),
+				formatDepends(t.DependsOn, st.ActiveStatus, st.Archived), formatTicketHealth(st, v))
+		}
 	}
-	archived := archivedIDs(root)
-	fmt.Fprintln(out, "| id | status | owner | platforms | writable_paths | depends_on |")
-	fmt.Fprintln(out, "|---|---|---|---|---|---|")
-	for _, tf := range tickets {
-		t := tf.T
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n",
-			t.ID, t.Status, t.Owner, strings.Join(t.Platforms, ","), strings.Join(t.WritablePaths, ", "),
-			formatDepends(t.DependsOn, activeStatus, archived))
+	if len(st.OrphanWorktrees) > 0 || len(st.OrphanBranches) > 0 {
+		fmt.Fprintf(out, "[INFO] 检测到 %d 个孤儿 worktree、%d 个孤儿分支（运行 exdevai handoff doctor 查看详情）\n",
+			len(st.OrphanWorktrees), len(st.OrphanBranches))
 	}
 	return nil
+}
+
+func formatTicketHealth(st *workspaceState, v *ticketView) string {
+	var parts []string
+	if v.Stale {
+		parts = append(parts, "STALE("+formatDurationShort(st.Now.Sub(v.LastActivity))+")")
+	}
+	if v.WorktreeDisplay != "" {
+		wt := v.WorktreeDisplay
+		var flags []string
+		if v.Ahead > 0 {
+			flags = append(flags, fmt.Sprintf("+%d", v.Ahead))
+		}
+		if len(v.DirtyFiles) > 0 {
+			flags = append(flags, "dirty")
+		}
+		if len(flags) > 0 {
+			wt += " (" + strings.Join(flags, ",") + ")"
+		}
+		parts = append(parts, wt)
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " ")
 }
 
 // archivedIDs 返回 handoffs/archive/ 下已归档工单的 id 集合（以去 .md 后缀的文件名与 frontmatter id 共同索引）。
@@ -518,18 +651,26 @@ func CloseWithOptions(root, ref string, opts CloseOptions, out io.Writer) error 
 	} else if cleared {
 		fmt.Fprintf(out, "[INFO] 已清理当前工作树工单绑定: %s\n", closedID)
 	}
-	return handleClosedDependents(root, closedID, opts.RefreshDependents, out)
+	return handleClosedDependents(root, closedID, opts, out)
 }
 
-func handleClosedDependents(root, closedID string, refresh bool, out io.Writer) error {
+func handleClosedDependents(root, closedID string, opts CloseOptions, out io.Writer) error {
 	active, err := governance.ActiveTickets(root)
 	if err != nil {
 		return err
 	}
+	activeStatus := make(map[string]frontmatter.Status, len(active))
+	var activeLocks []lockEntry
 	var dependents []*governance.TicketFile
 	for _, tf := range active {
 		if err := tf.Load(); err != nil {
 			continue
+		}
+		activeStatus[tf.T.ID] = tf.T.Status
+		if tf.T.Status.IsActive() {
+			if pats, perr := glob.CompileAll(tf.T.WritablePaths); perr == nil {
+				activeLocks = append(activeLocks, lockEntry{id: tf.T.ID, pats: pats})
+			}
 		}
 		for _, dep := range tf.T.DependsOn {
 			if strings.TrimSpace(dep) == closedID {
@@ -541,7 +682,7 @@ func handleClosedDependents(root, closedID string, refresh bool, out io.Writer) 
 	if len(dependents) == 0 {
 		return nil
 	}
-	if !refresh {
+	if !opts.RefreshDependents && !opts.UnlockDependents {
 		var openIDs []string
 		for _, tf := range dependents {
 			if tf.T.Status == frontmatter.StatusOpen || tf.T.Status == frontmatter.StatusDraft {
@@ -554,17 +695,69 @@ func handleClosedDependents(root, closedID string, refresh bool, out io.Writer) 
 		}
 		return nil
 	}
+
 	sha, err := gitutil.ShortSHA(root)
 	if err != nil {
-		return fmt.Errorf("刷新下游工单 base_commit 失败: 无法读取 HEAD 的短 SHA: %w", err)
+		return fmt.Errorf("更新下游工单失败: 无法读取 HEAD 的短 SHA: %w", err)
 	}
-	for _, tf := range dependents {
-		if tf.T.Status != frontmatter.StatusOpen && tf.T.Status != frontmatter.StatusDraft {
-			fmt.Fprintf(out, "[INFO] 下游工单 %s 当前状态为 %s，跳过刷新 base_commit\n", tf.T.ID, tf.T.Status)
-			continue
+
+	unlocked := map[string]bool{}
+	if opts.UnlockDependents {
+		archived := archivedIDs(root)
+		for _, tf := range dependents {
+			if tf.T.Status != frontmatter.StatusDraft {
+				continue
+			}
+			if waiting := unreadyDepends(tf.T.DependsOn, activeStatus, archived); len(waiting) > 0 {
+				fmt.Fprintf(out, "[INFO] 下游 DRAFT 工单 %s 仍有未就绪依赖（WAIT: %s），保持 DRAFT\n", tf.T.ID, strings.Join(waiting, ", "))
+				continue
+			}
+			pats, perr := glob.CompileAll(tf.T.WritablePaths)
+			if perr != nil {
+				fmt.Fprintf(out, "[INFO] 下游 DRAFT 工单 %s 的 writable_paths 含非法 glob，跳过自动解锁: %v\n", tf.T.ID, perr)
+				continue
+			}
+			if conflictID, pair := firstOverlap(pats, activeLocks); conflictID != "" {
+				fmt.Fprintf(out, "[INFO] 下游 DRAFT 工单 %s 前置依赖已就绪，但写锁与活跃工单 %s 相交（%s ∩ %s），跳过自动解锁（保持 DRAFT）\n",
+					tf.T.ID, conflictID, pair[0], pair[1])
+				continue
+			}
+			data, rerr := os.ReadFile(tf.Abs)
+			if rerr != nil {
+				return rerr
+			}
+			updated, uerr := frontmatter.UpdateStatus(data, frontmatter.StatusOpen)
+			if uerr != nil {
+				return fmt.Errorf("工单 %s: %w", tf.Rel, uerr)
+			}
+			updated, uerr = frontmatter.UpdateScalar(updated, "base_commit", frontmatter.Scalar(sha))
+			if uerr != nil {
+				return fmt.Errorf("工单 %s: %w", tf.Rel, uerr)
+			}
+			if werr := os.WriteFile(tf.Abs, updated, 0o644); werr != nil {
+				return fmt.Errorf("写入 %s: %w", tf.Rel, werr)
+			}
+			tf.T.Status = frontmatter.StatusOpen
+			tf.T.BaseCommit = sha
+			activeStatus[tf.T.ID] = frontmatter.StatusOpen
+			activeLocks = append(activeLocks, lockEntry{id: tf.T.ID, pats: pats})
+			unlocked[tf.T.ID] = true
+			fmt.Fprintf(out, "[OK] 已自动解锁下游工单: %s（DRAFT → OPEN，base_commit: %s）\n", tf.Rel, sha)
 		}
-		if err := refreshTicketBase(tf, sha, out); err != nil {
-			return err
+	}
+
+	if opts.RefreshDependents {
+		for _, tf := range dependents {
+			if unlocked[tf.T.ID] {
+				continue
+			}
+			if tf.T.Status != frontmatter.StatusOpen && tf.T.Status != frontmatter.StatusDraft {
+				fmt.Fprintf(out, "[INFO] 下游工单 %s 当前状态为 %s，跳过刷新 base_commit\n", tf.T.ID, tf.T.Status)
+				continue
+			}
+			if err := refreshTicketBase(tf, sha, out); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

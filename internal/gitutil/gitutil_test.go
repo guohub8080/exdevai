@@ -319,3 +319,129 @@ func TestIsValidSHA(t *testing.T) {
 		}
 	}
 }
+
+func TestWorktreeListRemovePruneAndBranches(t *testing.T) {
+	// 解析器纯单测
+	porcelain := "worktree /repo\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\n" +
+		"worktree /repo/dev_temp/worktrees/w-1\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/work/w-1\nlocked reason\n\n" +
+		"worktree /repo/dev_temp/worktrees/gone\nHEAD 3333333333333333333333333333333333333333\ndetached\nprunable gitdir file points to non-existent location\n"
+	parsed := ParseWorktreePorcelain([]byte(porcelain))
+	if len(parsed) != 3 || !parsed[0].Main || parsed[0].Branch != "main" ||
+		parsed[1].Main || parsed[1].Branch != "work/w-1" || !parsed[1].Locked ||
+		!parsed[2].Detached || !parsed[2].Prunable {
+		t.Fatalf("ParseWorktreePorcelain 不符: %+v", parsed)
+	}
+
+	// 真实 Git 仓库测试
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	base := repo.Commit(t, "init", "a.txt")
+	if ts, err := LastCommitUnix(repo.Root); err != nil || ts <= 0 {
+		t.Fatalf("LastCommitUnix = (%d, %v)", ts, err)
+	}
+
+	wt1 := filepath.Join(repo.Root, "dev_temp", "worktrees", "w-1")
+	if err := os.MkdirAll(filepath.Dir(wt1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WorktreeAdd(repo.Root, wt1, "work/w-1"); err != nil {
+		t.Fatalf("WorktreeAdd 失败: %v", err)
+	}
+	list, err := WorktreeList(repo.Root)
+	if err != nil || len(list) != 2 || !SamePath(list[0].Path, repo.Root) || !SamePath(list[1].Path, wt1) || list[1].Branch != "work/w-1" {
+		t.Fatalf("WorktreeList = (%+v, %v)", list, err)
+	}
+	branches, err := LocalBranches(repo.Root, "work/")
+	if err != nil || !reflect.DeepEqual(branches, []string{"work/w-1"}) {
+		t.Fatalf("LocalBranches(work/) = (%v, %v)", branches, err)
+	}
+	if cur, err := CurrentBranch(wt1); err != nil || cur != "work/w-1" {
+		t.Errorf("CurrentBranch(wt1) = (%q, %v)", cur, err)
+	}
+
+	// 在 wt1 提交一个新 commit，验证 IsAncestor 与 CommitsAhead
+	if err := os.WriteFile(filepath.Join(wt1, "b.txt"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddPaths(wt1, "b.txt"); err != nil {
+		t.Fatal(err)
+	}
+	repo.Git(t, "-C", wt1, "commit", "-q", "-m", "wip")
+	ahead, err := CommitsAhead(wt1, base, "HEAD")
+	if err != nil || ahead != 1 {
+		t.Errorf("CommitsAhead = (%d, %v), 期望 1", ahead, err)
+	}
+	if merged, err := IsAncestor(repo.Root, "work/w-1", "HEAD"); err != nil || merged {
+		t.Errorf("未合入分支 IsAncestor 应为 false: (%v, %v)", merged, err)
+	}
+
+	// 干净 worktree 可安全移除；未合入分支 -d 拒绝、-D 删除
+	if err := WorktreeRemove(repo.Root, wt1, false); err != nil {
+		t.Fatalf("WorktreeRemove 失败: %v", err)
+	}
+	if err := DeleteBranch(repo.Root, "work/w-1", false); err == nil {
+		t.Error("未合入分支 force=false 应拒绝删除")
+	}
+	if err := DeleteBranch(repo.Root, "work/w-1", true); err != nil {
+		t.Fatalf("DeleteBranch force=true 失败: %v", err)
+	}
+	if left, err := LocalBranches(repo.Root, "work/"); err != nil || len(left) != 0 {
+		t.Errorf("删除后不应残留 work/* 分支: (%v, %v)", left, err)
+	}
+
+	// 手动删掉 worktree 目录后 WorktreeList 报告 Prunable，WorktreePrune 清理
+	wt2 := filepath.Join(repo.Root, "dev_temp", "worktrees", "w-2")
+	if err := WorktreeAdd(repo.Root, wt2, "work/w-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(wt2); err != nil {
+		t.Fatal(err)
+	}
+	list, err = WorktreeList(repo.Root)
+	if err != nil || len(list) != 2 || !list[1].Prunable {
+		t.Fatalf("目录丢失后应报告 Prunable: (%+v, %v)", list, err)
+	}
+	if err := WorktreePrune(repo.Root); err != nil {
+		t.Fatalf("WorktreePrune 失败: %v", err)
+	}
+	if list, err = WorktreeList(repo.Root); err != nil || len(list) != 1 {
+		t.Errorf("Prune 后应仅剩主工作树: (%+v, %v)", list, err)
+	}
+}
+
+func TestDiffAddedLines(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "src/a.go", "package src\n\nfunc a() {}\n")
+	base := repo.Commit(t, "seed", "src/a.go")
+
+	repo.Write(t, "src/a.go", "package src\n\nfunc a() {\n\tpanic(\"TODO\")\n}\n")
+	repo.Write(t, "src/中文.rs", "fn f() {\n    todo!()\n}\n")
+	repo.Commit(t, "add stubs", "src/a.go", "src/中文.rs")
+
+	got, err := DiffAddedLines(repo.Root, base)
+	if err != nil {
+		t.Fatalf("DiffAddedLines 失败: %v", err)
+	}
+	want := []AddedLine{
+		{File: "src/a.go", Line: 3, Text: "func a() {"},
+		{File: "src/a.go", Line: 4, Text: "\tpanic(\"TODO\")"},
+		{File: "src/a.go", Line: 5, Text: "}"},
+		{File: "src/中文.rs", Line: 1, Text: "fn f() {"},
+		{File: "src/中文.rs", Line: 2, Text: "    todo!()"},
+		{File: "src/中文.rs", Line: 3, Text: "}"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("DiffAddedLines 不符:\n got: %+v\nwant: %+v", got, want)
+	}
+
+	// 工作区未提交新增行
+	repo.Write(t, "src/a.go", "package src\n\nfunc a() {\n\tpanic(\"TODO\")\n}\nfunc b() { panic(\"WIP\") }\n")
+	wtGot, err := WorktreeAddedLines(repo.Root)
+	if err != nil {
+		t.Fatalf("WorktreeAddedLines 失败: %v", err)
+	}
+	wantWT := []AddedLine{{File: "src/a.go", Line: 6, Text: "func b() { panic(\"WIP\") }"}}
+	if !reflect.DeepEqual(wtGot, wantWT) {
+		t.Errorf("WorktreeAddedLines 不符:\n got: %+v\nwant: %+v", wtGot, wantWT)
+	}
+}

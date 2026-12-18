@@ -150,34 +150,238 @@ func TestCheckTicketFormat(t *testing.T) {
 }
 
 func TestCheckMatrix(t *testing.T) {
-	cases := []struct {
+	// 构造含两个真实 commit（c1、c2）的沙箱工厂，验证矩阵校验与真实 Git commit 存在性。
+	setup := func(t *testing.T) (*gitutiltest.Repo, string, string) {
+		t.Helper()
+		repo := newSandbox(t)
+		c1 := repo.HEAD(t)
+		repo.Write(t, "extra.txt", "v2\n")
+		c2 := repo.Commit(t, "second", "extra.txt")
+		return repo, c1, c2
+	}
+	type tc struct {
 		name    string
 		status  string
 		plat    []string
-		receipt string
+		order   string // 为空时使用默认 ORDER 正文
+		receipt func(c1, c2 string) string
 		pass    bool
-		wantOut string
-	}{
-		{"全部 PASS 且 commit 一致", "READY_FOR_REVIEW", []string{"macos", "windows"}, matrix("| macos | `darwin/arm64` git=abc1234 | abc1234 | rc=0 | PASS |", "| windows | `windows/amd64` git=abc1234 | abc1234 | rc=0 | pass |"), true, "必验平台 [macos, windows] 均为 PASS，验收 commit abc1234 一致"},
-		{"PENDING 结论", "READY_FOR_REVIEW", []string{"macos", "windows"}, matrix("| macos | e1 | abc1234 | rc=0 | PASS |", "| windows | e2 | abc1234 | rc=0 | PENDING |"), false, `平台 windows 的结论为 "PENDING"（要求 PASS）`},
-		{"缺少平台行", "READY_FOR_REVIEW", []string{"macos", "windows"}, matrix("| macos | e1 | abc1234 | rc=0 | PASS |"), false, "缺少平台 windows 的验收行"},
-		{"commit 不一致", "READY_FOR_REVIEW", []string{"macos", "windows"}, matrix("| macos | e1 | abc1234 | rc=0 | PASS |", "| windows | e2 | abc1235 | rc=0 | PASS |"), false, "各平台验收 commit 不一致: abc1234 / abc1235"},
-		{"commit 为空", "READY_FOR_REVIEW", []string{"macos"}, matrix("| macos | e1 |  | rc=0 | PASS |"), false, "平台 macos 的验收 commit 为空"},
-		{"commit 为占位符", "READY_FOR_REVIEW", []string{"macos"}, matrix("| macos | e1 | `<sha>` | rc=0 | PASS |"), false, "平台 macos 的验收 commit 为空"},
-		{"缺少表格", "READY_FOR_REVIEW", []string{"macos"}, "- **交付提交**：\n", false, "RECEIPT 中未找到验收矩阵表格"},
-		{"缺分隔行", "READY_FOR_REVIEW", []string{"macos"}, "| 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |\n| macos | e | abc1234 | rc=0 | PASS |\n", false, "缺少 |---|---|---|---|---| 分隔行"},
-		{"PARTIAL_VERIFIED 不校验", "PARTIAL_VERIFIED", []string{"macos", "windows"}, matrix("| macos | e1 |  |  | PENDING |", "| windows | e2 |  |  | PENDING |"), true, "无待校验的跨平台验收矩阵"},
-		{"any 不校验", "READY_FOR_REVIEW", []string{"any"}, matrix("| any | e |  |  | PENDING |"), true, "无待校验的跨平台验收矩阵"},
-		{"非必验平台不参与", "READY_FOR_REVIEW", []string{"macos"}, matrix("| macos | e1 | abc1234 | rc=0 | PASS |", "| linux | e2 |  |  | PENDING |"), true, "验收 commit abc1234 一致"},
-		{"同平台重复行均 PASS", "READY_FOR_REVIEW", []string{"macos"}, matrix("| macos | e1 | abc1234 | rc=0 | PASS |", "| MACOS | e2 | abc1234 | rc=0 | PASS |"), true, "验收 commit abc1234 一致"},
-		{"同平台重复行冲突", "READY_FOR_REVIEW", []string{"macos"}, matrix("| macos | e1 | abc1234 | rc=0 | PASS |", "| macos | e2 | abc1234 | rc=0 | FAIL |"), false, `平台 macos 的结论为 "FAIL"`},
-		{"CRLF 正文", "READY_FOR_REVIEW", []string{"macos"}, strings.ReplaceAll(matrix("| macos | e1 | abc1234 | rc=0 | PASS |"), "\n", "\r\n"), true, "验收 commit abc1234 一致"},
-		{"表格在 RECEIPT 段之外无效", "READY_FOR_REVIEW", []string{"macos"}, "- **交付提交**：\n\n## 3. APPENDIX\n\n" + matrix("| macos | e1 | abc1234 | rc=0 | PASS |"), false, "RECEIPT 中未找到验收矩阵表格"},
+		wantOut func(c1, c2 string) string
+	}
+	constStr := func(s string) func(string, string) string { return func(string, string) string { return s } }
+	cases := []tc{
+		{
+			name:   "全部 PASS 且 commit 一致",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos", "windows"},
+			receipt: func(c1, _ string) string {
+				return matrix("| macos | `darwin/arm64` git="+c1+" | "+c1+" | rc=0 | PASS |", "| windows | `windows/amd64` git="+c1+" | "+c1+" | rc=0 | pass |")
+			},
+			pass: true,
+			wantOut: func(c1, _ string) string {
+				return "必验平台 [macos, windows] 均为 PASS，验收 commit " + c1 + " 一致"
+			},
+		},
+		{
+			name:   "PENDING 结论",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos", "windows"},
+			receipt: func(c1, _ string) string {
+				return matrix("| macos | e1 | "+c1+" | rc=0 | PASS |", "| windows | e2 | "+c1+" | rc=0 | PENDING |")
+			},
+			pass:    false,
+			wantOut: constStr(`平台 windows 的结论为 "PENDING"（要求 PASS）`),
+		},
+		{
+			name:    "缺少平台行",
+			status:  "READY_FOR_REVIEW",
+			plat:    []string{"macos", "windows"},
+			receipt: func(c1, _ string) string { return matrix("| macos | e1 | " + c1 + " | rc=0 | PASS |") },
+			pass:    false,
+			wantOut: constStr("缺少平台 windows 的验收行"),
+		},
+		{
+			name:   "commit 不一致",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos", "windows"},
+			receipt: func(c1, c2 string) string {
+				return matrix("| macos | e1 | "+c1+" | rc=0 | PASS |", "| windows | e2 | "+c2+" | rc=0 | PASS |")
+			},
+			pass:    false,
+			wantOut: constStr("各平台验收 commit 不一致"),
+		},
+		{
+			name:    "commit 为空",
+			status:  "READY_FOR_REVIEW",
+			plat:    []string{"macos"},
+			receipt: constStr(matrix("| macos | e1 |  | rc=0 | PASS |")),
+			pass:    false,
+			wantOut: constStr("平台 macos 的验收 commit 为空"),
+		},
+		{
+			name:    "commit 为占位符",
+			status:  "READY_FOR_REVIEW",
+			plat:    []string{"macos"},
+			receipt: constStr(matrix("| macos | e1 | `<sha>` | rc=0 | PASS |")),
+			pass:    false,
+			wantOut: constStr("平台 macos 的验收 commit 为空"),
+		},
+		{
+			name:    "commit 在 Git 仓库中不存在",
+			status:  "READY_FOR_REVIEW",
+			plat:    []string{"macos"},
+			receipt: constStr(matrix("| macos | e1 | deadbeef | rc=0 | PASS |")),
+			pass:    false,
+			wantOut: constStr("验收 commit deadbeef 在当前 Git 仓库中不存在"),
+		},
+		{
+			name:    "缺少表格",
+			status:  "READY_FOR_REVIEW",
+			plat:    []string{"macos"},
+			receipt: constStr("- **交付提交**：\n"),
+			pass:    false,
+			wantOut: constStr("RECEIPT 中未找到验收矩阵表格"),
+		},
+		{
+			name:   "缺分隔行",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos"},
+			receipt: func(c1, _ string) string {
+				return "| 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |\n| macos | e | " + c1 + " | rc=0 | PASS |\n"
+			},
+			pass:    false,
+			wantOut: constStr("缺少 |---|---|---|---|---| 分隔行"),
+		},
+		{
+			name:    "PARTIAL_VERIFIED 不校验",
+			status:  "PARTIAL_VERIFIED",
+			plat:    []string{"macos", "windows"},
+			receipt: constStr(matrix("| macos | e1 |  |  | PENDING |", "| windows | e2 |  |  | PENDING |")),
+			pass:    true,
+			wantOut: constStr("无待校验的跨平台验收矩阵"),
+		},
+		{
+			name:    "any 平台 PENDING 假交卷拦截",
+			status:  "READY_FOR_REVIEW",
+			plat:    []string{"any"},
+			receipt: constStr(matrix("| any | `<os>/<arch>` | `<sha>` | `rc=0` | PENDING |")),
+			pass:    false,
+			wantOut: constStr(`平台 any 的结论为 "PENDING"（要求 PASS）`),
+		},
+		{
+			name:   "any 平台真实 commit 且 PASS 通过",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"any"},
+			receipt: func(c1, _ string) string {
+				return "- **交付提交**：`" + c1 + "`（功能完成）\n- **写锁自检**：`exdevai scope` → `rc=0`\n\n" +
+					matrix("| any | `darwin/arm64` | "+c1+" | rc=0 | PASS |")
+			},
+			pass:    true,
+			wantOut: func(c1, _ string) string { return "必验平台 [any] 均为 PASS，验收 commit " + c1 + " 一致" },
+		},
+		{
+			name:   "any 平台残余 rc=? 占位符拦截",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"any"},
+			receipt: func(c1, _ string) string {
+				return "- **写锁自检**：`exdevai scope` → `rc=?`\n\n" +
+					matrix("| any | `darwin/arm64` | "+c1+" | rc=0 | PASS |")
+			},
+			pass:    false,
+			wantOut: constStr("RECEIPT 含未填写的门禁占位符 rc=?"),
+		},
+		{
+			name:   "交付提交为假 SHA 拦截",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"any"},
+			receipt: func(c1, _ string) string {
+				return "- **交付提交**：`deadbeef`\n\n" +
+					matrix("| any | `darwin/arm64` | "+c1+" | rc=0 | PASS |")
+			},
+			pass:    false,
+			wantOut: constStr("RECEIPT 的「交付提交」deadbeef 在当前 Git 仓库中不存在"),
+		},
+		{
+			name:   "ORDER 含未勾选任务项拦截",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"any"},
+			order:  "- [x] 已完成项\n- [ ] 尚未完成的子任务\n",
+			receipt: func(c1, _ string) string {
+				return matrix("| any | `darwin/arm64` | " + c1 + " | rc=0 | PASS |")
+			},
+			pass:    false,
+			wantOut: constStr(`ORDER 含 1 项未勾选验收项（首个: "尚未完成的子任务"）`),
+		},
+		{
+			name:   "ORDER 围栏代码块中的未勾选示例不误报",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"any"},
+			order:  "- [x] 已完成项\n```md\n- [ ] 代码块中的示例\n```\n",
+			receipt: func(c1, _ string) string {
+				return matrix("| any | `darwin/arm64` | " + c1 + " | rc=0 | PASS |")
+			},
+			pass:    true,
+			wantOut: func(c1, _ string) string { return "必验平台 [any] 均为 PASS，验收 commit " + c1 + " 一致" },
+		},
+		{
+			name:   "非必验平台不参与",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos"},
+			receipt: func(c1, _ string) string {
+				return matrix("| macos | e1 | "+c1+" | rc=0 | PASS |", "| linux | e2 |  |  | PENDING |")
+			},
+			pass:    true,
+			wantOut: func(c1, _ string) string { return "验收 commit " + c1 + " 一致" },
+		},
+		{
+			name:   "同平台重复行均 PASS",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos"},
+			receipt: func(c1, _ string) string {
+				return matrix("| macos | e1 | "+c1+" | rc=0 | PASS |", "| MACOS | e2 | "+c1+" | rc=0 | PASS |")
+			},
+			pass:    true,
+			wantOut: func(c1, _ string) string { return "验收 commit " + c1 + " 一致" },
+		},
+		{
+			name:   "同平台重复行冲突",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos"},
+			receipt: func(c1, _ string) string {
+				return matrix("| macos | e1 | "+c1+" | rc=0 | PASS |", "| macos | e2 | "+c1+" | rc=0 | FAIL |")
+			},
+			pass:    false,
+			wantOut: constStr(`平台 macos 的结论为 "FAIL"`),
+		},
+		{
+			name:   "CRLF 正文",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos"},
+			receipt: func(c1, _ string) string {
+				return strings.ReplaceAll(matrix("| macos | e1 | "+c1+" | rc=0 | PASS |"), "\n", "\r\n")
+			},
+			pass:    true,
+			wantOut: func(c1, _ string) string { return "验收 commit " + c1 + " 一致" },
+		},
+		{
+			name:   "表格在 RECEIPT 段之外无效",
+			status: "READY_FOR_REVIEW",
+			plat:   []string{"macos"},
+			receipt: func(c1, _ string) string {
+				return "- **交付提交**：`" + c1 + "`\n\n## 3. APPENDIX\n\n" + matrix("| macos | e1 | "+c1+" | rc=0 | PASS |")
+			},
+			pass:    false,
+			wantOut: constStr("RECEIPT 中未找到验收矩阵表格"),
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			repo := newSandbox(t)
-			writeTicket(t, repo, "t-001-x", c.status, c.plat, []string{"cmd/**"}, c.receipt)
+			repo, c1, c2 := setup(t)
+			rel := writeTicket(t, repo, "t-001-x", c.status, c.plat, []string{"cmd/**"}, c.receipt(c1, c2))
+			if c.order != "" {
+				raw := repo.Read(t, rel)
+				repo.Write(t, rel, strings.Replace(raw, "## 1. ORDER\n\n目标\n", "## 1. ORDER\n\n"+c.order, 1))
+			}
 			opts, out, _ := defOpts(repo)
 			ok, err := Check(opts)
 			if err != nil {
@@ -186,11 +390,12 @@ func TestCheckMatrix(t *testing.T) {
 			if ok != c.pass {
 				t.Errorf("Check = %v, 期望 %v:\n%s", ok, c.pass, out.String())
 			}
-			if !strings.Contains(out.String(), c.wantOut) {
-				t.Errorf("输出缺少 %q:\n%s", c.wantOut, out.String())
+			want := c.wantOut(c1, c2)
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("输出缺少 %q:\n%s", want, out.String())
 			}
-			if !c.pass && !strings.Contains(out.String(), "请保持 status: PARTIAL_VERIFIED") {
-				t.Errorf("失败时应提示保持 PARTIAL_VERIFIED:\n%s", out.String())
+			if !c.pass && !strings.Contains(out.String(), "PARTIAL_VERIFIED") {
+				t.Errorf("失败时应提示保持非交付状态:\n%s", out.String())
 			}
 		})
 	}
@@ -205,7 +410,7 @@ func TestCheckLocksDisjoint(t *testing.T) {
 		t.Fatalf("不相交的写锁应通过: (%v, %v)\n%s", ok, err, out.String())
 	}
 	// 与写锁相交的工单：无论状态是 READY_FOR_REVIEW、BLOCKED 还是 DRAFT 都不参与
-	writeTicket(t, repo, "c-003-z", "READY_FOR_REVIEW", nil, []string{"src/**"}, "")
+	writeTicket(t, repo, "c-003-z", "READY_FOR_REVIEW", nil, []string{"src/**"}, matrix("| any | `darwin/arm64` | "+repo.HEAD(t)+" | rc=0 | PASS |"))
 	opts, out, _ = defOpts(repo)
 	if ok, _ := Check(opts); !ok {
 		t.Fatalf("非活跃状态的工单不参与写锁相交检查:\n%s", out.String())

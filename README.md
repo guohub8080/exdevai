@@ -67,10 +67,10 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 |---|---|
 | `exdevai init [--hooks] [--activate-hooks] [--skill] [--agents] [--spec] [--all] [--preset go\|rust\|py\|ts\|ts-pkg[,...]] [--force]` | 幂等初始化治理脚手架与 Git Hooks；`--skill` 随仓写入项目级 Skill，`--agents` 生成 `AGENTS.md` 骨架，`--spec` 生成 `spec/README.md` 骨架，`--all` = `--hooks --skill --agents --spec`（激活钩子仍需 `--activate-hooks`），`--preset` 支持 `go/rust/py/ts/ts-pkg` 逗号组合（`ts` 面向 Web/WebView 应用，如 `rust,ts`；`ts-pkg` 仅面向 TypeScript npm 包仓并追加 `ts-pkg-verdaccio` 与 `[verify.pack]`；含 `ts`/`ts-pkg` 时追加 `eslint.config.js`） |
 | `exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]` | 升级 `exdevai` 后安全刷新仓库内托管脚手架（`.githooks/*`、项目级 Skill、`handoffs` 模板），**绝不改动** `exdevai.toml` / `AGENTS.md` / `spec/`；省略目标标志时自动刷新已存在的托管文件 |
-| `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、跨平台验收矩阵、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
+| `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、`READY_FOR_REVIEW` 交付验收矩阵（含 `any` 平台、ORDER 未勾选任务项与真实 Git commit 校验）、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；目标工单解析优先级：显式参数 > `EXDEVAI_TICKET` > 当前 `git-dir/exdevai_ticket` 绑定 > 唯一 `IN_PROGRESS` 工单（默认模式下自动忽略来自历史提交的其他工单文件，避免批次发单基线误报） |
 | `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（自动叠加未入库的 `dev_temp/exdevai.local.toml` 本机 `prepend_path`/`env` 等覆盖；或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
-| `exdevai handoff status \| new <id> [--owner] [--platforms] [--write] [--depends] \| claim <id-or-path> [--owner] [--worktree [<dir>]] [--branch] [--commit] \| close <id-or-path> [--refresh-dependents] \| sync-base [<id> \| --all]` | 工单状态机：列表（展示 `depends_on` 就绪度 `READY`/`WAIT`）、签发（`base_commit` 取 HEAD，可选声明前置依赖）、认领（校验 `OPEN` 与依赖就绪，可选建 worktree、刷新 `base_commit`、写入 `git-dir/exdevai_ticket` 硬绑定并生成认领提交）、归档为 `CLOSED`（顺带清理匹配的绑定文件，可选联动刷新下游 `base_commit`）、一键刷新待开工工单的 `base_commit` |
+| `exdevai handoff status [--stale <dur>] [--json] \| next [--json] \| new <id> [...] \| claim <id-or-path> [...] \| doctor [--stale <dur>] [--json] \| abort (<id> \| --orphans) [--delete-branch] [--force] [--dry-run] \| close <id> [--refresh-dependents] [--unlock-dependents] \| sync-base [<id> \| --all]` | 工单状态机与并行协调：`status` 实时查看依赖就绪度/关联 worktree/僵死告警（支持 `--json`）；`next` 计算当前可无冲突并行派发的最大就绪集；`new`/`claim` 签发与 worktree 绑定；`doctor` 体检僵死跑路（`STALE`）、假交卷、新增 diff 未实现占位（`STUB_IN_DIFF`）与孤儿 worktree/分支（异常返回 `1`）；`abort` 安全止损回收（脏工作区或未合入分支默认拦截 `exit 1`，加 `--force` 强清）；`close` 归档解绑并支持 `--unlock-dependents` 自动解锁依赖已清零且写锁无冲突的下游 `DRAFT` 工单 |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
 | `exdevai knowledgebase index \| search \| show \| add \| inbox \| publish \| pull` | 柔性填坑库（本机个人卡 > `pull` 共享缓存 > 二进制离线快照）：支持目录、检索、阅读、投递、审阅、`publish` 安检上传与 `pull` 纯文本增量同步（无需重编二进制，可在任意目录运行） |
@@ -125,6 +125,7 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode", "ts-pkg-verdaccio"]
 | `rust-path-stdlib` | **禁手拼宿主路径（Rust）**：`fs::{read,read_to_string,write,read_dir,create_dir,create_dir_all,remove_file,remove_dir_all,metadata}` 与 `File::{open,create}` 首参禁 `format!` 含 `/` / `\\` 与 `+ "/"`（改用 `Path::new(...).join(...)` / `PathBuf`） | 仅检查 I/O 首参；`exdevai:allow-path`；支持 `[rules.<name>]` |
 | `ts-path-stdlib` | **禁手拼宿主路径（TS/JS）**：`fs.*` / `fsPromises.*`（`readFile*`、`writeFile*`、`appendFile*`、`readdir*`、`mkdir*`、`rm*`、`unlink*`、`stat*`、`existsSync`、`createReadStream`、`createWriteStream`）首参禁含 `/` / `\\` 的模板字符串拼接与 `+ '/'`（改用 `path.join` / `path.resolve`） | 仅检查 I/O 首参；`exdevai:allow-path`；支持 `[rules.<name>]` |
 | `no-manual-path-concat` | **禁手拼宿主路径聚合规则**：勾选一条等价启用以上 4 条原子规则（`go/py/rust/ts-path-stdlib`） | `exdevai:allow-path`；支持 `[rules.no-manual-path-concat]` 限定目录 |
+| `no-unfinished-stub` | **禁未实现代码占位（防烂尾）**：拦截非测试代码中的 Rust `todo!()`/`unimplemented!()`、Go `panic("TODO/not implemented/未实现")`、Python `raise NotImplementedError`、TS/JS `throw new Error("TODO/not implemented")` | 跳过注释/字符串/测试文件及 Rust `#[cfg(test)]` 之后；`exdevai:allow-stub`；支持 `[rules.no-unfinished-stub]` |
 
 ## 填坑库 knowledgebase（三层解耦：本机个人 > pull 共享缓存 > 二进制离线兜底）
 
@@ -145,7 +146,7 @@ exdevai knowledgebase publish [--inbox] [--dry-run] [--pr] [--repo owner/name] <
 | 码 | 含义 |
 |---|---|
 | `0` | 全部通过 / 允许放行 |
-| `1` | 检查不通过、越界写入、门禁步骤失败、Git Hook 拦截（`verify` 为失败步骤的真实退出码，超时固定返回 `124`） |
+| `1` | 检查不通过、越界写入、门禁步骤失败、`handoff doctor` 检出异常、`handoff abort` 命中安全阻断、Git Hook 拦截（`verify` 为失败步骤的真实退出码，超时固定返回 `124`） |
 | `2` | 用法错误、配置解析错误、文件缺失、无效 Git 引用，以及 `hook agent-guard` 的拦截 |
 
 ## 环境变量

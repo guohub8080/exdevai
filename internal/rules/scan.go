@@ -50,6 +50,8 @@ func check(name, root string, files []string, rc RuleConfig, out io.Writer) ([]F
 		return checkTSPathStdlib(root, files)
 	case "no-manual-path-concat":
 		return checkNoManualPathConcat(root, files)
+	case "no-unfinished-stub":
+		return checkNoUnfinishedStub(root, files)
 	}
 	if isTSRule(name) {
 		return checkTS(name, root, files)

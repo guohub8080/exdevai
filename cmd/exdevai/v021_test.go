@@ -227,10 +227,10 @@ func TestInitAllThenCheckPassesCLI(t *testing.T) {
 	}
 }
 
-// 帮助文本同步 init / handoff 的新选项，版本号为 0.5.3。
+// 帮助文本同步 init / handoff 的新选项，版本号为 0.5.4。
 func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
-	if Version != "0.5.3" {
-		t.Errorf("Version = %q, 期望 0.5.3", Version)
+	if Version != "0.5.4" {
+		t.Errorf("Version = %q, 期望 0.5.4", Version)
 	}
 	code, out, errOut := execCLI("", "init", "-h")
 	if code != 0 || errOut != "" {
@@ -245,13 +245,13 @@ func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("handoff -h = (%d, %q, %q)", code, out, errOut)
 	}
-	for _, want := range []string{"claim <id-or-path>", "--worktree", "--branch", "--commit"} {
+	for _, want := range []string{"claim <id-or-path>", "--worktree", "--branch", "--commit", "doctor", "abort", "next", "--unlock-dependents", "--json"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("handoff 用法应包含 %q: %q", want, out)
 		}
 	}
 	_, out, _ = execCLI("", "--help")
-	for _, want := range []string{"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架", "claim <id-or-path>", "exdevai_ticket"} {
+	for _, want := range []string{"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架", "claim <id-or-path>", "exdevai_ticket", "doctor", "abort", "--unlock-dependents"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("总帮助应说明 %q:\n%s", want, out)
 		}

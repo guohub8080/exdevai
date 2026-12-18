@@ -434,6 +434,9 @@ func TestUpgradeCLIAndAutoUpgradeCommandFilter(t *testing.T) {
 		{"skill", "print"},
 		{"check", "-h"},
 		{"--root"},
+		{"handoff", "status", "--json"},
+		{"handoff", "doctor", "--json"},
+		{"handoff", "next", "--json"},
 	} {
 		if shouldAutoUpgrade(blocked) {
 			t.Errorf("shouldAutoUpgrade(%v) 应为 false（热路径/只读管道/帮助严禁自动升级）", blocked)
@@ -451,7 +454,7 @@ func TestRulesListCLI(t *testing.T) {
 		"ts-pkg-no-publish-registry", "ts-pkg-no-npmrc-registry", "ts-pkg-no-link",
 		"ts-pkg-verdaccio", "ts-pkg-verdaccio-probe",
 		"go-path-stdlib", "py-path-stdlib", "rust-path-stdlib", "ts-path-stdlib",
-		"no-manual-path-concat",
+		"no-manual-path-concat", "no-unfinished-stub",
 	}
 	code, out, errOut := execCLI("", "rules", "list")
 	if code != 0 || errOut != "" {

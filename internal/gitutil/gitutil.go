@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -146,6 +148,263 @@ func GitDir(root string) (string, error) {
 func WorktreeAdd(root, dir, branch string) error {
 	_, err := New(root).Output("worktree", "add", "-b", branch, dir, "HEAD")
 	return err
+}
+
+// WorktreeInfo 描述 `git worktree list --porcelain` 中的一个工作树条目。
+type WorktreeInfo struct {
+	Path     string // 工作树绝对路径（filepath.Clean 后）
+	HEAD     string // HEAD 完整 SHA（无提交仓库为空）
+	Branch   string // 本地分支短名（去 refs/heads/ 前缀；detached 时为空）
+	Bare     bool
+	Detached bool
+	Locked   bool
+	Prunable bool
+	Main     bool // 列表中首条为主工作树
+}
+
+// WorktreeList 列出仓库及全部关联 worktree 的状态。
+func WorktreeList(root string) ([]WorktreeInfo, error) {
+	out, err := New(root).Output("worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	return ParseWorktreePorcelain(out), nil
+}
+
+// ParseWorktreePorcelain 解析 `git worktree list --porcelain` 输出。
+func ParseWorktreePorcelain(out []byte) []WorktreeInfo {
+	text := strings.ReplaceAll(string(out), "\r\n", "\n")
+	var list []WorktreeInfo
+	var cur *WorktreeInfo
+	flush := func() {
+		if cur != nil && cur.Path != "" {
+			if len(list) == 0 {
+				cur.Main = true
+			}
+			list = append(list, *cur)
+		}
+		cur = nil
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			flush()
+			p := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+			cur = &WorktreeInfo{Path: filepath.Clean(filepath.FromSlash(p))}
+		case cur == nil:
+			continue
+		case strings.HasPrefix(line, "HEAD "):
+			h := strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
+			if !strings.HasPrefix(h, "0000000000") {
+				cur.HEAD = h
+			}
+		case strings.HasPrefix(line, "branch "):
+			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(ref, "refs/heads/")
+		case line == "bare":
+			cur.Bare = true
+		case line == "detached":
+			cur.Detached = true
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			cur.Locked = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			cur.Prunable = true
+		}
+	}
+	flush()
+	return list
+}
+
+// WorktreeRemove 移除指定关联 worktree；force=true 时强制删除含未提交改动的工作树。
+func WorktreeRemove(root, dir string, force bool) error {
+	clean := filepath.Clean(dir)
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, clean)
+	_, err := New(root).Output(args...)
+	return err
+}
+
+// WorktreePrune 清理目录已丢失的残缺 worktree 元数据。
+func WorktreePrune(root string) error {
+	_, err := New(root).Output("worktree", "prune")
+	return err
+}
+
+// LocalBranches 列出匹配前缀（如 "work/"，为空列全部）的本地分支短名（按字典序排序）。
+func LocalBranches(root, prefix string) ([]string, error) {
+	refPattern := "refs/heads"
+	if p := strings.Trim(strings.TrimSpace(prefix), "/"); p != "" {
+		refPattern = "refs/heads/" + p
+	}
+	out, err := New(root).Output("for-each-ref", "--format=%(refname:short)", refPattern)
+	if err != nil {
+		return nil, err
+	}
+	var branches []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		if b := strings.TrimSpace(line); b != "" {
+			branches = append(branches, b)
+		}
+	}
+	sort.Strings(branches)
+	return branches, nil
+}
+
+// CurrentBranch 返回当前检出的本地分支短名；detached HEAD 或无提交时返回 ""。
+func CurrentBranch(root string) (string, error) {
+	out, code, err := New(root).Exit("symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// DeleteBranch 删除本地分支；force=false 用 -d（仅允许已合入分支），force=true 用 -D。
+func DeleteBranch(root, name string, force bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("非法分支名 %q", name)
+	}
+	flag := "-d"
+	if force {
+		flag = "-D"
+	}
+	_, err := New(root).Output("branch", flag, name)
+	return err
+}
+
+// IsAncestor 报告 ancestor 是否是 descendant 的祖先提交（等价于是否已合入）。
+func IsAncestor(root, ancestor, descendant string) (bool, error) {
+	_, code, err := New(root).Exit("merge-base", "--is-ancestor", ancestor, descendant)
+	if err != nil {
+		return false, err
+	}
+	if code == 0 {
+		return true, nil
+	}
+	if code == 1 {
+		return false, nil
+	}
+	return false, &Error{Args: []string{"merge-base", "--is-ancestor", ancestor, descendant}, Code: code}
+}
+
+// CommitsAhead 返回 ref 领先 base 的提交数（`git rev-list --count base..ref`）。
+func CommitsAhead(root, base, ref string) (int, error) {
+	out, err := New(root).Output("rev-list", "--count", base+".."+ref)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0, fmt.Errorf("解析提交数失败: %w", err)
+	}
+	return n, nil
+}
+
+// LastCommitUnix 返回 HEAD 最近一次提交的 Unix 秒级时间戳；空仓库报错。
+func LastCommitUnix(root string) (int64, error) {
+	out, err := New(root).Output("log", "-1", "--format=%ct")
+	if err != nil {
+		return 0, err
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("解析提交时间失败: %w", err)
+	}
+	return ts, nil
+}
+
+// AddedLine 是 unified diff 中的一条新增代码行（含仓库相对 POSIX 路径与目标文件 1-based 行号）。
+type AddedLine struct {
+	File string
+	Line int
+	Text string
+}
+
+// DiffAddedLines 返回 `<base>..HEAD` 中全部新增（`+`）行。
+func DiffAddedLines(root, base string) ([]AddedLine, error) {
+	out, err := New(root).Output("-c", "core.quotePath=false", "diff", "-U0", "--no-renames", "--no-color", base+"..HEAD")
+	if err != nil {
+		return nil, err
+	}
+	return ParseUnifiedDiffAdded(out), nil
+}
+
+// WorktreeAddedLines 返回工作区（含已暂存与未暂存改动）相对 HEAD 的全部新增（`+`）行。
+func WorktreeAddedLines(root string) ([]AddedLine, error) {
+	out, err := New(root).Output("-c", "core.quotePath=false", "diff", "-U0", "--no-renames", "--no-color", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	return ParseUnifiedDiffAdded(out), nil
+}
+
+var hunkHeaderRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+// ParseUnifiedDiffAdded 解析 `git diff -U0 --no-renames --no-color` 输出，提取全部新增行及其目标行号。
+func ParseUnifiedDiffAdded(out []byte) []AddedLine {
+	text := strings.ReplaceAll(string(out), "\r\n", "\n")
+	var added []AddedLine
+	curFile := ""
+	curLine := 0
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			curFile = ""
+			curLine = 0
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.TrimPrefix(line, "+++ ")
+			if p == "/dev/null" {
+				curFile = ""
+				continue
+			}
+			if strings.HasPrefix(p, `"`) && strings.HasSuffix(p, `"`) {
+				if uq, err := strconv.Unquote(p); err == nil {
+					p = uq
+				}
+			}
+			curFile = strings.TrimPrefix(p, "b/")
+		case strings.HasPrefix(line, "@@ "):
+			if m := hunkHeaderRe.FindStringSubmatch(line); m != nil {
+				if n, err := strconv.Atoi(m[1]); err == nil {
+					curLine = n
+				}
+			}
+		case curFile != "" && curLine > 0 && strings.HasPrefix(line, "+"):
+			added = append(added, AddedLine{File: curFile, Line: curLine, Text: line[1:]})
+			curLine++
+		case curFile != "" && curLine > 0 && strings.HasPrefix(line, " "):
+			curLine++
+		}
+	}
+	return added
+}
+
+// SamePath 判断两个文件系统路径是否指向同一目录或文件（兼容 macOS /var → /private/var 与 Windows 短路径）。
+func SamePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			p = real
+		}
+		return filepath.Clean(p)
+	}
+	return norm(a) == norm(b)
 }
 
 // AddPaths 显式暂存指定路径列表。

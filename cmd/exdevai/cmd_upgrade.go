@@ -46,7 +46,7 @@ func (c *cli) cmdUpgrade(args []string) int {
 }
 
 // shouldAutoUpgrade 判断当前命令行调用是否允许触发冷却期自动版本检查与升级：
-// hook / upgrade / version / skill print / 帮助与用法错误一律豁免。
+// hook / upgrade / version / skill print / --json 机读管道 / 帮助与用法错误一律豁免。
 func shouldAutoUpgrade(rawArgs []string) bool {
 	_, args, err := extractRoot(rawArgs)
 	if err != nil || len(args) == 0 {
@@ -55,6 +55,14 @@ func shouldAutoUpgrade(rawArgs []string) bool {
 	cmd, rest := args[0], args[1:]
 	if wantsHelp(args) || wantsHelp(rest) {
 		return false
+	}
+	for _, a := range rest {
+		if a == "--" {
+			break
+		}
+		if a == "--json" {
+			return false
+		}
 	}
 	switch cmd {
 	case "init", "sync", "check", "scope", "verify", "handoff", "knowledgebase", "rules":

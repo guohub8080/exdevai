@@ -661,3 +661,112 @@ exclude = ["legacy/**"]
 		}
 	})
 }
+
+func TestV054CLIFeatures(t *testing.T) {
+	t.Run("handoff doctor / abort / next / status --json / close --unlock-dependents 端到端闭环", func(t *testing.T) {
+		repo := newRepo(t)
+		repo.Git(t, "config", "user.name", "exdevai-test")
+		repo.Git(t, "config", "user.email", "exdevai-test@example.invalid")
+		run := func(args ...string) (int, string, string) {
+			return execCLI("", append([]string{"--root", repo.Root}, args...)...)
+		}
+
+		// 用法错误一律 exit 2
+		for _, bad := range [][]string{
+			{"handoff", "doctor", "extra"},
+			{"handoff", "doctor", "--stale", "not-a-dur"},
+			{"handoff", "doctor", "--stale", "0s"},
+			{"handoff", "doctor", "--stale", "-1h"},
+			{"handoff", "status", "--stale", "bad"},
+			{"handoff", "next", "extra"},
+			{"handoff", "abort"},
+			{"handoff", "abort", "--orphans", "w-1"},
+			{"handoff", "abort", "a", "b"},
+		} {
+			if code, _, errOut := run(bad...); code != 2 || !strings.HasPrefix(errOut, "[ERROR]") {
+				t.Errorf("%v 应返回用法错误 exit 2，实际 (%d, %q)", bad, code, errOut)
+			}
+		}
+
+		// 健康仓库：doctor 返回 0
+		if code, out, errOut := run("handoff", "doctor"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] handoff doctor 检查通过") {
+			t.Fatalf("健康仓库 doctor 应返回 0: (%d, %q, %q)", code, out, errOut)
+		}
+
+		// 签发两张并行工单 + 一张依赖 w-1 的 DRAFT 工单
+		if code, _, errOut := run("handoff", "new", "w-1", "--write", "pkg1/**"); code != 0 {
+			t.Fatalf("new w-1 失败: (%d, %q)", code, errOut)
+		}
+		if code, _, errOut := run("handoff", "new", "w-2", "--write", "pkg2/**"); code != 0 {
+			t.Fatalf("new w-2 失败: (%d, %q)", code, errOut)
+		}
+		repo.Write(t, "handoffs/active/w-3-draft.md", "---\nid: w-3-draft\nstatus: DRAFT\nowner: unassigned\nbase_commit: "+repo.HEAD(t)+"\ndepends_on:\n  - w-1\nwritable_paths:\n  - pkg3/**\n---\n\n## 1. ORDER\n\n目标\n\n## 2. RECEIPT\n\n")
+		repo.Commit(t, "issue tickets", "handoffs/active/w-1.md", "handoffs/active/w-2.md", "handoffs/active/w-3-draft.md")
+
+		// next --json 列出 w-1 与 w-2 均可并行
+		if code, out, errOut := run("handoff", "next", "--json"); code != 0 || errOut != "" || !strings.Contains(out, `"w-1"`) || !strings.Contains(out, `"w-2"`) {
+			t.Fatalf("handoff next --json 失败: (%d, %q, %q)", code, out, errOut)
+		}
+
+		// 认领 w-1 到 worktree，并在 worktree 塞入未实现占位 + 脏改动 → doctor 返回 exit 1
+		if code, _, errOut := run("handoff", "claim", "w-1", "--worktree", "--commit"); code != 0 {
+			t.Fatalf("claim w-1 失败: (%d, %q)", code, errOut)
+		}
+		wt1 := filepath.Join(repo.Root, "dev_temp", "worktrees", "w-1")
+		if err := os.MkdirAll(filepath.Join(wt1, "pkg1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt1, "pkg1", "a.go"), []byte("package pkg1\nfunc f() { panic(\"TODO\") }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errOut := run("handoff", "doctor", "--json"); code != 1 || errOut != "" || !strings.Contains(out, `"STUB_IN_DIFF"`) {
+			t.Fatalf("含未实现占位时 doctor 应返回 exit 1: (%d, %q, %q)", code, out, errOut)
+		}
+		// status --json 展示关联 worktree 与实时 IN_PROGRESS
+		if code, out, errOut := run("handoff", "status", "--json"); code != 0 || errOut != "" || !strings.Contains(out, `"worktree": "dev_temp/worktrees/w-1"`) || !strings.Contains(out, `"dirty": true`) {
+			t.Fatalf("status --json 应反映 worktree 实时状态: (%d, %q, %q)", code, out, errOut)
+		}
+
+		// abort w-1 脏 worktree 未加 --force → 安全阻断 exit 1
+		if code, _, errOut := run("handoff", "abort", "w-1"); code != 1 || !strings.Contains(errOut, "[BLOCKED]") {
+			t.Fatalf("脏 worktree 未加 --force 应返回 exit 1: (%d, %q)", code, errOut)
+		}
+		// abort w-1 --delete-branch --force → exit 0 彻底回收
+		if code, out, errOut := run("handoff", "abort", "w-1", "--delete-branch", "--force"); code != 0 || errOut != "" || !strings.Contains(out, "已退回工单") {
+			t.Fatalf("abort --delete-branch --force 失败: (%d, %q, %q)", code, out, errOut)
+		}
+		// 回收后 doctor 恢复健康（exit 0）
+		if code, _, errOut := run("handoff", "doctor"); code != 0 || errOut != "" {
+			t.Fatalf("回收后 doctor 应返回 0: (%d, %q)", code, errOut)
+		}
+
+		// close w-1 --unlock-dependents 自动解锁 w-3-draft → OPEN
+		if code, out, errOut := run("handoff", "close", "w-1", "--unlock-dependents"); code != 0 || errOut != "" || !strings.Contains(out, "DRAFT → OPEN") {
+			t.Fatalf("close --unlock-dependents 失败: (%d, %q, %q)", code, out, errOut)
+		}
+		if tk3, err := frontmatter.LoadTicket(repo.Abs("handoffs/active/w-3-draft.md")); err != nil || tk3.Status != frontmatter.StatusOpen {
+			t.Fatalf("w-3-draft 应被解锁为 OPEN: (%+v, %v)", tk3, err)
+		}
+	})
+
+	t.Run("check 拦截 no-unfinished-stub 与 any 平台假交卷", func(t *testing.T) {
+		repo := newRepo(t)
+		repo.Write(t, "exdevai.toml", "[guards]\nrules = [\"no-unfinished-stub\"]\n")
+		repo.Write(t, "src/wip.rs", "pub fn a() { todo!() }\n")
+		repo.Commit(t, "seed stub", "exdevai.toml", "src/wip.rs")
+		if code, out, _ := execCLI("", "--root", repo.Root, "check"); code != 1 || !strings.Contains(out, "[FAIL] no-unfinished-stub: src/wip.rs:1:") {
+			t.Fatalf("no-unfinished-stub 违规应返回 1: (%d, %q)", code, out)
+		}
+		repo.Write(t, "src/wip.rs", "pub fn a() { todo!() } // exdevai:allow-stub\n")
+		repo.Add(t, "src/wip.rs")
+		if code, out, _ := execCLI("", "--root", repo.Root, "check"); code != 0 {
+			t.Fatalf("行内 exdevai:allow-stub 豁免后 check 应通过: (%d, %q)", code, out)
+		}
+
+		// any 平台假交卷（PENDING + 未勾选任务）在 check 中被拦截（exit 1）
+		repo.Write(t, "handoffs/active/f-1.md", "---\nid: f-1\nstatus: READY_FOR_REVIEW\nowner: ai\nbase_commit: "+repo.HEAD(t)+"\nplatforms_required:\n  - any\nwritable_paths:\n  - src/**\n---\n\n## 1. ORDER\n\n- [ ] 未完成任务\n\n## 2. RECEIPT\n\n| 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |\n|---|---|---|---|---|\n| any | `<os>/<arch>` | `<sha>` | `rc=0` | PENDING |\n")
+		if code, out, _ := execCLI("", "--root", repo.Root, "check"); code != 1 || !strings.Contains(out, "ORDER 含 1 项未勾选验收项") || !strings.Contains(out, `平台 any 的结论为 "PENDING"`) {
+			t.Fatalf("any 平台假交卷应被 check 拦截: (%d, %q)", code, out)
+		}
+	})
+}

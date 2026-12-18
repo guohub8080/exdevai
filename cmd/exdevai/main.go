@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/guohub8080/exdevai/internal/config"
 	"github.com/guohub8080/exdevai/internal/gitutil"
@@ -25,7 +26,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.5.3"
+const Version = "0.5.4"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -49,8 +50,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   verify <target> [--dir <subdir>] [-- <cmd> [args...]]
         执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码（自动叠加未入库的 dev_temp/exdevai.local.toml 本机环境覆盖）；
         传入 -- <cmd...> 时借用该目标的 lock / lock_timeout / low_priority / timeout / prepend_path / env 执行单条临时命令
-  handoff status | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] [--depends a,b] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]
-        工单状态机：列表（含 depends_on 就绪度） / 签发 / 认领（按 worktree 绑定 git-dir/exdevai_ticket） / 归档 / 刷新 base_commit
+  handoff status [--stale <dur>] [--json] | next [--json] | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] [--depends a,b] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | doctor [--stale <dur>] [--json] | abort (<id-or-path> | --orphans) [--delete-branch] [--force] [--dry-run] | close <id-or-path> [--refresh-dependents] [--unlock-dependents] | sync-base [<id-or-path> | --all]
+        工单状态机与并行协调：实时状态 / 可并行就绪集 / 签发 / 认领（按 worktree 绑定 git-dir/exdevai_ticket） / 烂尾体检（doctor） / 安全回收（abort） / 归档解锁 / 刷新 base_commit
   hook pre-commit | pre-push | agent-guard
         硬拦截钩子：暂存区写锁 / 禁止 AI git push / Agent PreToolUse 守卫
   knowledgebase index | search | show | add | inbox | publish | pull
@@ -91,7 +92,7 @@ var commandUsage = map[string]string{
 	"check":   "用法: exdevai check [--no-strict-size] [--all-hits]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
 	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
-	"handoff": "用法: exdevai handoff status | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | close <id-or-path> [--refresh-dependents] | sync-base [<id-or-path> | --all]",
+	"handoff": "用法: exdevai handoff status [--stale <dur>] [--json] | next [--json] | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | doctor [--stale <dur>] [--json] | abort (<id-or-path> | --orphans) [--delete-branch] [--force] [--dry-run] | close <id-or-path> [--refresh-dependents] [--unlock-dependents] | sync-base [<id-or-path> | --all]",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
 		"add --title <标题> [--id <slug>] [--tags a,b] [--body <正文> | --body-file <path>] [--direct] | inbox <list | approve <id> | reject <id>> | " +
@@ -604,6 +605,17 @@ func (c *cli) cmdVerify(args []string) int {
 	return code
 }
 
+func parseOptionalStale(raw, usage string) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("选项 --stale 须为正时长（如 30m、2h），收到 %q（%s）", raw, usage)
+	}
+	return d, nil
+}
+
 func (c *cli) cmdHandoff(args []string) int {
 	if len(args) == 0 {
 		return cliError(c.stderr, errors.New(commandUsage["handoff"]))
@@ -612,12 +624,86 @@ func (c *cli) cmdHandoff(args []string) int {
 	var err error
 	switch sub {
 	case "status":
-		if _, positional, perr := parseOptions(commandUsage["handoff"], rest, nil); perr != nil {
+		usage := "用法: exdevai handoff status [--stale <dur>] [--json]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "stale"}, {name: "json", boolean: true}})
+		if perr != nil {
 			return cliError(c.stderr, perr)
-		} else if len(positional) > 0 {
-			return cliError(c.stderr, fmt.Errorf("handoff status 不接受参数 %q（%s）", positional[0], commandUsage["handoff"]))
 		}
-		err = handoff.Status(c.root, c.stdout)
+		if len(positional) > 0 {
+			return cliError(c.stderr, fmt.Errorf("handoff status 不接受参数 %q（%s）", positional[0], usage))
+		}
+		stale, serr := parseOptionalStale(values["stale"], usage)
+		if serr != nil {
+			return cliError(c.stderr, serr)
+		}
+		err = handoff.StatusWithOptions(c.root, handoff.StatusOptions{
+			Stale: stale,
+			JSON:  flagOn(values, "json"),
+		}, c.stdout)
+	case "next":
+		usage := "用法: exdevai handoff next [--json]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "json", boolean: true}})
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		if len(positional) > 0 {
+			return cliError(c.stderr, fmt.Errorf("handoff next 不接受参数 %q（%s）", positional[0], usage))
+		}
+		err = handoff.Next(c.root, handoff.NextOptions{JSON: flagOn(values, "json")}, c.stdout)
+	case "doctor":
+		usage := "用法: exdevai handoff doctor [--stale <dur>] [--json]"
+		values, positional, perr := parseOptions(usage, rest, []option{{name: "stale"}, {name: "json", boolean: true}})
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		if len(positional) > 0 {
+			return cliError(c.stderr, fmt.Errorf("handoff doctor 不接受参数 %q（%s）", positional[0], usage))
+		}
+		stale, serr := parseOptionalStale(values["stale"], usage)
+		if serr != nil {
+			return cliError(c.stderr, serr)
+		}
+		healthy, derr := handoff.Doctor(c.root, handoff.DoctorOptions{
+			Stale: stale,
+			JSON:  flagOn(values, "json"),
+		}, c.stdout)
+		if derr != nil {
+			return cliError(c.stderr, derr)
+		}
+		return boolCode(healthy)
+	case "abort":
+		usage := "用法: exdevai handoff abort (<id-or-path> | --orphans) [--delete-branch] [--force] [--dry-run]"
+		values, positional, perr := parseOptions(usage, rest, []option{
+			{name: "orphans", boolean: true},
+			{name: "delete-branch", boolean: true},
+			{name: "force", boolean: true},
+			{name: "dry-run", boolean: true},
+		})
+		if perr != nil {
+			return cliError(c.stderr, perr)
+		}
+		orphans := flagOn(values, "orphans")
+		if (orphans && len(positional) > 0) || (!orphans && len(positional) != 1) {
+			return cliError(c.stderr, errors.New(usage))
+		}
+		ref := ""
+		if len(positional) == 1 {
+			ref = positional[0]
+		}
+		blocked, aerr := handoff.Abort(c.root, handoff.AbortOptions{
+			Ref:          ref,
+			Orphans:      orphans,
+			DeleteBranch: flagOn(values, "delete-branch"),
+			Force:        flagOn(values, "force"),
+			DryRun:       flagOn(values, "dry-run"),
+		}, c.stdout, c.stderr)
+		if aerr != nil {
+			return cliError(c.stderr, aerr)
+		}
+		if blocked {
+			return 1
+		}
+		return 0
 	case "new":
 		usage := "用法: exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>]"
 		values, positional, perr := parseOptions(usage, rest, []option{{name: "owner"}, {name: "platforms"}, {name: "write"}, {name: "depends"}})
@@ -642,8 +728,11 @@ func (c *cli) cmdHandoff(args []string) int {
 		}
 		err = handoff.Claim(c.root, opts, c.stdout)
 	case "close":
-		usage := "用法: exdevai handoff close <id-or-path> [--refresh-dependents]"
-		values, positional, perr := parseOptions(usage, rest, []option{{name: "refresh-dependents", boolean: true}})
+		usage := "用法: exdevai handoff close <id-or-path> [--refresh-dependents] [--unlock-dependents]"
+		values, positional, perr := parseOptions(usage, rest, []option{
+			{name: "refresh-dependents", boolean: true},
+			{name: "unlock-dependents", boolean: true},
+		})
 		if perr != nil {
 			return cliError(c.stderr, perr)
 		}
@@ -652,6 +741,7 @@ func (c *cli) cmdHandoff(args []string) int {
 		}
 		err = handoff.CloseWithOptions(c.root, positional[0], handoff.CloseOptions{
 			RefreshDependents: flagOn(values, "refresh-dependents"),
+			UnlockDependents:  flagOn(values, "unlock-dependents"),
 		}, c.stdout)
 	case "sync-base":
 		usage := "用法: exdevai handoff sync-base [<id-or-path> | --all]"

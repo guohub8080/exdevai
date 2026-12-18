@@ -122,9 +122,11 @@ steps = [
    - frontmatter 必填键：`id`、`status`、`owner`、`base_commit`、`writable_paths`（`platforms_required` 可选，缺省视为 `["any"]`）；
    - `status` 枚举：`DRAFT | OPEN | IN_PROGRESS | BLOCKED | PARTIAL_VERIFIED | READY_FOR_REVIEW | CLOSED`；`handoffs/active/` 下禁止 `CLOSED`；
    - 正文必须含 `## 1. ORDER` 与 `## 2. RECEIPT`（标题词后不能紧跟 ASCII 字母；Go 标准 `regexp` 无负向先行，用等价边界匹配，不引入第三方库）。
-2. **跨平台验收矩阵一致性检查**：
-   - 当工单 `status == READY_FOR_REVIEW` 且 `platforms_required` 非空且不等于 `["any"]` 时，解析 `## 2. RECEIPT` 中的 Markdown 表格（格式：`| 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |`）；
-   - 要求每个必验平台都存在一行、结论列为 `PASS`（大小写不敏感）、且所有必验平台的验收 commit 非空且**完全一致**；否则 `[FAIL]`（提示应保持 `PARTIAL_VERIFIED`）。
+2. **交付验收与跨平台矩阵一致性检查**：
+   - 对全部非模板的 `status == READY_FOR_REVIEW` 活跃工单生效（包含 `platforms_required: ["any"]`）：
+   - 检查 `## 1. ORDER` 不得残留未勾选的 Markdown 任务清单 `- [ ]`（忽略围栏代码块）；
+   - 检查 `## 2. RECEIPT` 不得残留模板占位符（`rc=?`、`<sha>`、`<os>/<arch>`、`PENDING`），若填写了「交付提交」须为合法且真实存在于当前 Git 仓库的 commit SHA；
+   - 解析 `## 2. RECEIPT` 验收矩阵（`| 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |`）：明确必验平台须逐行存在、`any` 平台至少有一行且全部行均须 `PASS`、验收 commit 非空、彼此一致且真实存在于当前 Git 仓库；否则 `[FAIL]`。
 3. **活跃工单写锁不相交检查**：
    - 扫描 `handoffs/active/*.md` 中 `status ∈ {OPEN, IN_PROGRESS, PARTIAL_VERIFIED}` 的工单；
    - 将两份 `writable_paths` 的 glob 编译为 NFA 做积构造可达性精确判定（`**` 必须独占一段，`a/**` 不含 `a` 自身，前导/尾部 `/` 与 `.`/`..` 段报错 exit 2）；存在共同可达路径时输出 `[FAIL]` 列出冲突工单与规则对。
@@ -137,8 +139,8 @@ steps = [
 6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
    - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB）；命中 `guards.rules_exclude` 任一 glob 的路径不参与文件扫描类规则（`git-lf` 直接检查根 `.gitattributes` 工作区文件，不受 `rules_exclude` 影响）。
    - 默认每条规则最多打印 50 处命中并附 `共 N 处命中` 汇总；传入 `--all-hits` 时输出全部命中不截断（便于存量摸底与清扫）。
-   - 22 条内置规则（每条均可独立勾选，并支持通过 `[rules.<name>]` 为单条规则配置 `include` / `exclude` 或探测 `url`）：
-     - 通用 / 语言基础（5 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）。
+   - 23 条内置规则（每条均可独立勾选，并支持通过 `[rules.<name>]` 为单条规则配置 `include` / `exclude` 或探测 `url`）：
+     - 通用 / 语言基础（6 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）、`no-unfinished-stub`（禁未实现占位：Rust `todo!()`/`unimplemented!()`、Go `panic("TODO/not implemented")`、Python `raise NotImplementedError`、TS/JS `throw new Error("TODO/not implemented")`；跳过注释、字符串、测试文件与 Rust `#[cfg(test)]` 之后，行内 `exdevai:allow-stub` 豁免）。
      - TypeScript / JavaScript 代码约束（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。
      - TypeScript 包发包规范与可选本地 Verdaccio 探测（5 条，**仅用于 TypeScript npm 包开发，WebView / Web 应用不启用**）：
        - 3 条原子静态规则可按需单选：`ts-pkg-no-publish-registry`（禁非 private `package.json` 写死 `publishConfig.registry`）、`ts-pkg-no-npmrc-registry`（禁仓库 `.npmrc` 提交凭据或写死私有/本地源）、`ts-pkg-no-link`（禁 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 提交跨仓 `link:` 依赖）；
@@ -169,11 +171,14 @@ steps = [
   - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
 - 诚实边界：`verify` 无法在驱动层硬切 GPU 算力百分比或控制内存 OOM，也无法接管绕过 `verify` 的裸命令或 IDE 后台语言服务器（如 `rust-analyzer`），这类宿主配置由 `SKILL.md` 指引 AI 结合 `knowledgebase` 提示用户按需设置。
 
-### 5. `exdevai handoff <status|new|claim|close|sync-base>`
-- `exdevai handoff status`：表格打印 `handoffs/active/*.md` 的 `id | status | owner | platforms | writable_paths`（若任一活跃工单声明了 `depends_on`，追加 `depends_on` 列展示 `READY (...)` / `WAIT (...)` 就绪度）；为空时打印 `[INFO] 无活跃工单`。
+### 5. `exdevai handoff <status|next|new|claim|doctor|abort|close|sync-base>`
+- `exdevai handoff status [--stale <dur>] [--json]`：展示 `handoffs/active/*.md` 的实时状态（自动叠加关联 worktree 的最新工单状态、领先提交数、脏状态与 `STALE` 告警；无 worktree/告警时保持原 5/6 列紧凑表格）；`--json` 输出含 `tickets`、`orphan_worktrees`、`orphan_branches` 的机读 JSON。
+- `exdevai handoff next [--json]`：基于 `depends_on` 与 NFA 写锁相交判定，计算当前可无冲突并行派发的最大 `OPEN` 就绪工单集（自动避开已在 worktree 中认领/进行中的工单及其写锁），同时列出等待依赖、写锁冲突与可解锁 `DRAFT` 清单。
 - `exdevai handoff new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>]`：基于内置模板在 `handoffs/active/<id>.md` 生成新工单（自动填入当前 `HEAD` 短 SHA 为 `base_commit`，`status: OPEN`，可选写入 `depends_on`）；若已存在返回 `2`。
 - `exdevai handoff claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit]`：校验工单处于 `OPEN`（`DRAFT` 报错提示先置 `OPEN`）且 `depends_on` 已就绪；带 `--worktree` 时默认在 `dev_temp/worktrees/<id>` 建分支 `work/<id>`（可自定义目录与 `--branch`）；将目标工作树私有 `git-dir/exdevai_ticket` 绑定为该工单 `id`，原地更新 frontmatter（`status: IN_PROGRESS`、可选 `owner`、`base_commit` 刷新为认领前 `HEAD` 短 SHA，严禁触碰 `## 1. ORDER` 正文）；带 `--commit` 时仅暂存该工单并生成规范认领提交。
-- `exdevai handoff close <id-or-path> [--refresh-dependents]`：校验工单存在于 `handoffs/active/`，将 frontmatter 的 `status` 改为 `CLOSED`，移动到 `handoffs/archive/<basename>`（保留全部 ORDER 与 RECEIPT 正文）；若当前 `git-dir/exdevai_ticket` 指向该已结工单则顺带清理绑定文件；传入 `--refresh-dependents` 时同步把依赖本单的 `OPEN`/`DRAFT` 下游工单 `base_commit` 刷新为当前 `HEAD`（未传时若有下游待开工工单则打印 `[INFO]` 提示）。
+- `exdevai handoff doctor [--stale <dur>] [--json]`：全仓体检跑路/僵死（`STALE`，默认 `2h`）、脏交付（`DIRTY_READY`）、假交卷（`UNCHECKED_ORDER`/`RECEIPT_INCOMPLETE`/`INVALID_COMMIT`/`EMPTY_DELIVERY`）、新增 diff 含未实现占位（`STUB_IN_DIFF`，仅扫新增行不报存量旧债，支持 `exdevai:allow-stub`）、孤儿/残缺 worktree（`ORPHAN_WORKTREE`/`PRUNABLE_WORKTREE`）、孤儿 `work/*` 分支（`ORPHAN_BRANCH`）与失效绑定（`ORPHAN_BINDING`）；全部健康返回 `0`，检出任一异常返回 `1`，用法或环境错误返回 `2`。
+- `exdevai handoff abort (<id-or-path> | --orphans) [--delete-branch] [--force] [--dry-run]`：安全止损回收——单单模式将停滞/异常工单退回 `OPEN`、`owner: unassigned`、刷新 `base_commit` 为主干 `HEAD`（绝不触碰正文）、移除关联 worktree 与绑定并可选删分支；`--orphans` 模式批量清理孤儿/残缺 worktree、失效绑定与（配合 `--delete-branch`）孤儿 `work/*` 分支；默认保护脏 worktree 与未合入分支（命中安全护栏返回 `1`，仅在显式 `--force` 时强制销毁；`--dry-run` 仅预演不落盘）。
+- `exdevai handoff close <id-or-path> [--refresh-dependents] [--unlock-dependents]`：校验工单存在于 `handoffs/active/`，将 frontmatter 的 `status` 改为 `CLOSED`，移动到 `handoffs/archive/<basename>`（保留全部 ORDER 与 RECEIPT 正文）；若当前 `git-dir/exdevai_ticket` 指向该已结工单则顺带清理绑定文件；传入 `--unlock-dependents` 时将所有前置依赖已归档且写锁不与当前活跃工单冲突的下游 `DRAFT` 工单自动翻为 `OPEN` 并刷新 `base_commit`；传入 `--refresh-dependents` 时同步刷新其余依赖本单的 `OPEN`/`DRAFT` 下游 `base_commit`。
 - `exdevai handoff sync-base [<id-or-path> | --all]`：将指定活跃工单（或 `--all` 时全部 `OPEN`/`DRAFT` 活跃工单）的 `base_commit` 原地刷新为当前 `HEAD` 短 SHA，其余字节逐字节保留。
 
 ### 6. `exdevai hook <pre-commit|pre-push|agent-guard>`
