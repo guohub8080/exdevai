@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -28,6 +30,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,13 +43,24 @@ const (
 	EnvNoAutoUpgrade = "EXDEVAI_NO_AUTO_UPGRADE"
 	// EnvVersionCheckFile 可选覆盖冷却状态文件路径（便于隔离测试）。
 	EnvVersionCheckFile = "EXDEVAI_VERSION_CHECK_FILE"
+	// EnvProxy 独立控制 exdevai 升级请求的代理策略：
+	// 支持代理地址（http:// / https:// / socks5:// / socks5h://）、直连（direct / none / off / 0）或环境默认（env / auto）。
+	EnvProxy = "EXDEVAI_PROXY"
 
 	// DefaultCooldown 是常规命令后台自动检查新版本的默认冷却周期。
 	DefaultCooldown = 6 * time.Hour
 	// AutoCheckHTTPTimeout 是自动检查最新 Release 元数据的网络超时上限。
 	AutoCheckHTTPTimeout = 3 * time.Second
-	// UpgradeHTTPTimeout 是下载预编译包与校验文件的网络超时上限。
-	UpgradeHTTPTimeout = 60 * time.Second
+	// UpgradeDialTimeout 是升级请求建立 TCP 连接的超时上限。
+	UpgradeDialTimeout = 15 * time.Second
+	// UpgradeTLSHandshakeTimeout 是升级请求 TLS 握手的超时上限。
+	UpgradeTLSHandshakeTimeout = 15 * time.Second
+	// UpgradeResponseHeaderTimeout 是等待远端返回 HTTP 响应头的超时上限（不限制慢速流式下载总时长）。
+	UpgradeResponseHeaderTimeout = 30 * time.Second
+	// UpgradeBodyIdleTimeout 是流式下载期间无新字节到达的空闲超时上限（防半死连接无限挂起）。
+	UpgradeBodyIdleTimeout = 45 * time.Second
+	// AutoUpgradeMaxDuration 是后台冷却自动升级下载的总时长兜底上限。
+	AutoUpgradeMaxDuration = 10 * time.Minute
 
 	defaultGitHubAPIBase = "https://api.github.com"
 	checksumFileName     = "checksums.txt"
@@ -204,25 +218,93 @@ func CleanupOldBinary(exePath string) {
 	_ = os.Remove(exePath + ".old")
 }
 
+// ProxyMode 描述升级请求的网络代理模式。
+type ProxyMode string
+
+const (
+	// ProxyModeEnv 遵循系统/环境变量代理（HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY）。
+	ProxyModeEnv ProxyMode = "env"
+	// ProxyModeDirect 强制直连，忽略全部代理环境变量。
+	ProxyModeDirect ProxyMode = "direct"
+	// ProxyModeURL 经显式指定的代理 URL 转发请求。
+	ProxyModeURL ProxyMode = "url"
+)
+
+// ProxyConfig 是解析后的独立代理策略。
+type ProxyConfig struct {
+	Mode ProxyMode
+	URL  *url.URL
+}
+
+// ResolveProxy 按优先级（--no-proxy / --proxy > EXDEVAI_PROXY > 系统环境变量）解析升级代理配置。
+func ResolveProxy(explicitProxy string, noProxy bool, lookupEnv func(string) string) (ProxyConfig, error) {
+	explicit := strings.TrimSpace(explicitProxy)
+	if noProxy {
+		if explicit != "" && !isDirectProxyToken(explicit) {
+			return ProxyConfig{}, usageErrorf("--no-proxy 与 --proxy %q 不可同时指定", explicitProxy)
+		}
+		return ProxyConfig{Mode: ProxyModeDirect}, nil
+	}
+	spec := explicit
+	if spec == "" && lookupEnv != nil {
+		spec = strings.TrimSpace(lookupEnv(EnvProxy))
+	}
+	lower := strings.ToLower(spec)
+	switch lower {
+	case "", "env", "auto":
+		return ProxyConfig{Mode: ProxyModeEnv}, nil
+	case "direct", "none", "off", "0":
+		return ProxyConfig{Mode: ProxyModeDirect}, nil
+	}
+	parsed, err := url.Parse(spec)
+	if err != nil || parsed.Host == "" {
+		return ProxyConfig{}, usageErrorf("非法代理地址 %q（支持 http://、https://、socks5://、socks5h://，或 direct / env）", spec)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "http", "https", "socks5":
+		parsed.Scheme = scheme
+	case "socks5h":
+		// Go 标准库 net/http 内置 socks5 拨号器默认由代理端解析主机名，将 socks5h 归一为 socks5。
+		parsed.Scheme = "socks5"
+	default:
+		return ProxyConfig{}, usageErrorf("不支持的代理协议 %q（支持 http://、https://、socks5://、socks5h://，或 direct / env）", spec)
+	}
+	return ProxyConfig{Mode: ProxyModeURL, URL: parsed}, nil
+}
+
+func isDirectProxyToken(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "direct", "none", "off", "0":
+		return true
+	default:
+		return false
+	}
+}
+
 // Options 是显式 exdevai upgrade 命令的配置。
 type Options struct {
-	CurrentVersion string
-	Repo           string
-	CheckOnly      bool
-	Force          bool
-	GOOS           string // 为空取 runtime.GOOS
-	GOARCH         string // 为空取 runtime.GOARCH
-	TargetPath     string // 可选显式替换目标路径（测试注入用；为空自动定位当前二进制）
-	StateFile      string // 可选冷却状态文件路径
-	Out            io.Writer
-	APIBase        string
-	Token          string
-	HTTPClient     *http.Client
-	LookupEnv      func(string) string
-	HomeDir        func() (string, error)
-	RunGHToken     func(context.Context) (string, error)
-	Now            func() time.Time
-	PostUpgrade    func(ctx context.Context, exePath, homeDir string)
+	CurrentVersion        string
+	Repo                  string
+	CheckOnly             bool
+	Force                 bool
+	Proxy                 string // 可选独立代理（http:// / https:// / socks5:// / socks5h:// / direct / env）
+	NoProxy               bool   // true 时强制直连，忽略系统代理与 EXDEVAI_PROXY
+	GOOS                  string // 为空取 runtime.GOOS
+	GOARCH                string // 为空取 runtime.GOARCH
+	TargetPath            string // 可选显式替换目标路径（测试注入用；为空自动定位当前二进制）
+	StateFile             string // 可选冷却状态文件路径
+	Out                   io.Writer
+	APIBase               string
+	Token                 string
+	HTTPClient            *http.Client
+	ResponseHeaderTimeout time.Duration // 可选响应头超时（<=0 取 UpgradeResponseHeaderTimeout）
+	BodyIdleTimeout       time.Duration // 可选流式下载空闲读超时（<=0 取 UpgradeBodyIdleTimeout）
+	LookupEnv             func(string) string
+	HomeDir               func() (string, error)
+	RunGHToken            func(context.Context) (string, error)
+	Now                   func() time.Time
+	PostUpgrade           func(ctx context.Context, exePath, homeDir string)
 }
 
 // Result 汇总一次版本检查或升级的结果。
@@ -248,6 +330,10 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	proxyCfg, err := ResolveProxy(o.Proxy, o.NoProxy, lookupEnv)
+	if err != nil {
+		return Result{}, err
+	}
 	cur := CleanVersion(o.CurrentVersion)
 	goos := o.GOOS
 	if goos == "" {
@@ -261,8 +347,16 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	headerTimeout := o.ResponseHeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = UpgradeResponseHeaderTimeout
+	}
+	idleTimeout := o.BodyIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = UpgradeBodyIdleTimeout
+	}
 
-	gh := newReleaseClient(ctx, o.APIBase, o.Token, o.HTTPClient, UpgradeHTTPTimeout, lookupEnv, o.RunGHToken)
+	gh := newReleaseClient(ctx, o.APIBase, o.Token, o.HTTPClient, proxyCfg, UpgradeDialTimeout, UpgradeTLSHandshakeTimeout, headerTimeout, idleTimeout, lookupEnv, o.RunGHToken)
 	rel, found, err := gh.latestRelease(ctx, repo)
 	stateFile := resolveStateFile(o.StateFile, lookupEnv, o.HomeDir)
 	if !found && err == nil {
@@ -300,6 +394,7 @@ func Run(ctx context.Context, o Options) (Result, error) {
 		return res, err
 	}
 	CleanupOldBinary(exePath)
+	fmt.Fprintf(out, "[INFO] 正在下载 %s（v%s -> v%s）...\n", AssetName(latest, goos, goarch), cur, latest)
 
 	if err := downloadVerifyAndReplace(ctx, gh, rel, latest, goos, goarch, exePath, goos == "windows"); err != nil {
 		return res, err
@@ -361,6 +456,10 @@ func MaybeAutoUpgrade(ctx context.Context, o AutoOptions) (upgraded bool, exePat
 	if err != nil {
 		return false, ""
 	}
+	proxyCfg, err := ResolveProxy("", false, lookupEnv)
+	if err != nil {
+		return false, ""
+	}
 	stateFile := resolveStateFile(o.StateFile, lookupEnv, o.HomeDir)
 	if stateFile == "" {
 		return false, ""
@@ -386,7 +485,7 @@ func MaybeAutoUpgrade(ctx context.Context, o AutoOptions) (upgraded bool, exePat
 
 	checkCtx, cancel := context.WithTimeout(ctx, AutoCheckHTTPTimeout)
 	defer cancel()
-	checkClient := newReleaseClient(checkCtx, o.APIBase, o.Token, o.HTTPClient, AutoCheckHTTPTimeout, lookupEnv, o.RunGHToken)
+	checkClient := newReleaseClient(checkCtx, o.APIBase, o.Token, o.HTTPClient, proxyCfg, AutoCheckHTTPTimeout, AutoCheckHTTPTimeout, AutoCheckHTTPTimeout, AutoCheckHTTPTimeout, lookupEnv, o.RunGHToken)
 	rel, found, err := checkClient.latestRelease(checkCtx, repo)
 	if err != nil || !found {
 		return false, ""
@@ -406,9 +505,9 @@ func MaybeAutoUpgrade(ctx context.Context, o AutoOptions) (upgraded bool, exePat
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
-	dlCtx, dlCancel := context.WithTimeout(ctx, UpgradeHTTPTimeout)
+	dlCtx, dlCancel := context.WithTimeout(ctx, AutoUpgradeMaxDuration)
 	defer dlCancel()
-	dlClient := newReleaseClient(dlCtx, o.APIBase, o.Token, o.HTTPClient, UpgradeHTTPTimeout, lookupEnv, o.RunGHToken)
+	dlClient := newReleaseClient(dlCtx, o.APIBase, o.Token, o.HTTPClient, proxyCfg, UpgradeDialTimeout, UpgradeTLSHandshakeTimeout, UpgradeResponseHeaderTimeout, UpgradeBodyIdleTimeout, lookupEnv, o.RunGHToken)
 	if err := downloadVerifyAndReplace(dlCtx, dlClient, rel, latest, goos, goarch, exePath, goos == "windows"); err != nil {
 		return false, ""
 	}
@@ -793,12 +892,39 @@ func writeCheckState(file string, st checkState) {
 // ---- GitHub Releases API 客户端 ----
 
 type releaseClient struct {
-	base  string
-	token string
-	http  *http.Client
+	base        string
+	token       string
+	http        *http.Client
+	idleTimeout time.Duration
 }
 
-func newReleaseClient(ctx context.Context, apiBase, explicitToken string, client *http.Client, timeout time.Duration, lookupEnv func(string) string, runGH func(context.Context) (string, error)) *releaseClient {
+func buildHTTPClient(proxyCfg ProxyConfig, dialTimeout, tlsTimeout, headerTimeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+	}
+	switch proxyCfg.Mode {
+	case ProxyModeDirect:
+		tr.Proxy = nil
+	case ProxyModeURL:
+		tr.Proxy = http.ProxyURL(proxyCfg.URL)
+	default:
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	// 刻意不设 Client.Timeout：连接/TLS/响应头分别受 Transport 超时约束，
+	// 响应体由 idleTimeout 守卫，慢速直连下载大文件不会在固定秒数被硬掐断。
+	return &http.Client{Transport: tr}
+}
+
+func newReleaseClient(ctx context.Context, apiBase, explicitToken string, client *http.Client, proxyCfg ProxyConfig, dialTimeout, tlsTimeout, headerTimeout, idleTimeout time.Duration, lookupEnv func(string) string, runGH func(context.Context) (string, error)) *releaseClient {
 	base := strings.TrimRight(strings.TrimSpace(apiBase), "/")
 	if base == "" {
 		base = defaultGitHubAPIBase
@@ -822,9 +948,9 @@ func newReleaseClient(ctx context.Context, apiBase, explicitToken string, client
 	}
 	hc := client
 	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
+		hc = buildHTTPClient(proxyCfg, dialTimeout, tlsTimeout, headerTimeout)
 	}
-	return &releaseClient{base: base, token: tok, http: hc}
+	return &releaseClient{base: base, token: tok, http: hc, idleTimeout: idleTimeout}
 }
 
 func defaultGHToken(ctx context.Context) (string, error) {
@@ -902,7 +1028,9 @@ func (c *releaseClient) downloadAsset(ctx context.Context, assetURL string, maxB
 }
 
 func (c *releaseClient) fetchAsset(ctx context.Context, assetURL string, maxBytes int64) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -920,12 +1048,48 @@ func (c *releaseClient) fetchAsset(ctx context.Context, assetURL string, maxByte
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	data, err := readBodyWithIdleTimeout(ctx, cancel, resp.Body, maxBytes, c.idleTimeout)
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, resp.StatusCode, fmt.Errorf("文件超过大小上限（%d 字节）", maxBytes)
-	}
 	return data, resp.StatusCode, nil
+}
+
+// readBodyWithIdleTimeout 流式读取响应体：只要持续有字节到达就重置空闲计时器，
+// 既不误杀慢速直连下载，也在连接半死（超过 idleTimeout 无新字节）时及时中止。
+func readBodyWithIdleTimeout(parentCtx context.Context, cancelReq context.CancelFunc, body io.Reader, maxBytes int64, idleTimeout time.Duration) ([]byte, error) {
+	var timer *time.Timer
+	var timedOut atomic.Bool
+	if idleTimeout > 0 {
+		timer = time.AfterFunc(idleTimeout, func() {
+			timedOut.Store(true)
+			cancelReq()
+		})
+		defer timer.Stop()
+	}
+	var out bytes.Buffer
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if timer != nil {
+				timer.Reset(idleTimeout)
+			}
+			total += int64(n)
+			if total > maxBytes {
+				return nil, fmt.Errorf("文件超过大小上限（%d 字节）", maxBytes)
+			}
+			out.Write(buf[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			if timedOut.Load() && parentCtx.Err() == nil {
+				return nil, fmt.Errorf("下载流超过 %s 无数据响应（可使用 --proxy <地址> 或 --no-proxy 切换网络路径）", idleTimeout)
+			}
+			return nil, err
+		}
+	}
 }

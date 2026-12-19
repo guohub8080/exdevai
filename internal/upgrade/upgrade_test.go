@@ -10,11 +10,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -372,5 +374,240 @@ func TestUpgradeNoRelease404AndReExec(t *testing.T) {
 	rc := ReExec("go", []string{"env", "GOOS"}, strings.NewReader(""), &childOut, &childOut)
 	if rc != 0 || strings.TrimSpace(childOut.String()) == "" {
 		t.Errorf("ReExec 正常子进程 = (%d, %q)", rc, childOut.String())
+	}
+}
+
+func TestResolveProxy(t *testing.T) {
+	envOf := func(v string) func(string) string {
+		return func(k string) string {
+			if k == EnvProxy {
+				return v
+			}
+			return ""
+		}
+	}
+
+	// 1) 默认 / env / auto -> 遵循系统环境变量代理
+	for _, tc := range []struct {
+		explicit string
+		envVal   string
+	}{
+		{"", ""},
+		{"env", ""},
+		{"AUTO", ""},
+		{"", "env"},
+	} {
+		cfg, err := ResolveProxy(tc.explicit, false, envOf(tc.envVal))
+		if err != nil || cfg.Mode != ProxyModeEnv || cfg.URL != nil {
+			t.Errorf("ResolveProxy(%q, false, %q) = (%+v, %v), 期望 env", tc.explicit, tc.envVal, cfg, err)
+		}
+	}
+
+	// 2) direct / none / off / 0 与 --no-proxy -> 强制直连（且 --no-proxy 覆盖 EXDEVAI_PROXY）
+	for _, tok := range []string{"direct", "none", "off", "0", "DIRECT"} {
+		cfg, err := ResolveProxy(tok, false, envOf("http://127.0.0.1:7897"))
+		if err != nil || cfg.Mode != ProxyModeDirect {
+			t.Errorf("ResolveProxy(%q) = (%+v, %v), 期望 direct", tok, cfg, err)
+		}
+	}
+	if cfg, err := ResolveProxy("", true, envOf("http://127.0.0.1:7897")); err != nil || cfg.Mode != ProxyModeDirect {
+		t.Errorf("--no-proxy 应覆盖 EXDEVAI_PROXY: (%+v, %v)", cfg, err)
+	}
+	if cfg, err := ResolveProxy("direct", true, envOf("")); err != nil || cfg.Mode != ProxyModeDirect {
+		t.Errorf("--no-proxy + --proxy direct 允许共存: (%+v, %v)", cfg, err)
+	}
+
+	// 3) 显式 URL、EXDEVAI_PROXY 与 socks5h 归一化为 socks5
+	cfg, err := ResolveProxy("", false, envOf("http://127.0.0.1:7897"))
+	if err != nil || cfg.Mode != ProxyModeURL || cfg.URL.String() != "http://127.0.0.1:7897" {
+		t.Errorf("EXDEVAI_PROXY 解析失败: (%+v, %v)", cfg, err)
+	}
+	cfg, err = ResolveProxy("socks5h://127.0.0.1:1080", false, envOf("http://127.0.0.1:7897"))
+	if err != nil || cfg.Mode != ProxyModeURL || cfg.URL.String() != "socks5://127.0.0.1:1080" {
+		t.Errorf("--proxy socks5h 应优先并归一为 socks5: (%+v, %v)", cfg, err)
+	}
+
+	// 4) 冲突与非法代理 -> UsageError
+	for name, fn := range map[string]func() error{
+		"冲突选项": func() error { _, err := ResolveProxy("http://127.0.0.1:7897", true, envOf("")); return err },
+		"不支持协议": func() error { _, err := ResolveProxy("ftp://127.0.0.1:21", false, envOf("")); return err },
+		"缺少主机": func() error { _, err := ResolveProxy("http://", false, envOf("")); return err },
+		"裸词非法": func() error { _, err := ResolveProxy("127.0.0.1:7897", false, envOf("")); return err },
+	} {
+		err := fn()
+		var uErr *UsageError
+		if !errors.As(err, &uErr) {
+			t.Errorf("%s 应返回 UsageError，实际: %v", name, err)
+		}
+	}
+}
+
+func TestUpgradeSlowStreamSucceedsAndStalledStreamAborts(t *testing.T) {
+	bin := []byte("slow-stream-binary-v0.6.0")
+	asset := AssetName("0.6.0", "linux", "amd64")
+	tarData := makeTarGz(t, "exdevai", bin)
+
+	stallMode := false
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/guohub8080/exdevai/releases/latest":
+			_ = json.NewEncoder(w).Encode(releaseInfo{
+				TagName: "v0.6.0",
+				Assets: []releaseAsset{
+					{Name: asset, BrowserDownloadURL: srv.URL + "/dl/" + asset},
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+				},
+			})
+		case "/dl/checksums.txt":
+			_, _ = w.Write([]byte(sha256Hex(tarData) + "  " + asset + "\n"))
+		case "/dl/" + asset:
+			flusher, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			if stallMode {
+				// 写完响应头后完全停止吐字节，等待客户端空闲读超时中断
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-time.After(3 * time.Second):
+				}
+				return
+			}
+			// 拆成 8 段慢速吐出，总耗时 > BodyIdleTimeout（120ms），但每段间隔（35ms）< 120ms：
+			// 绝不应误触整包超时。
+			chunkSize := (len(tarData) + 7) / 8
+			for i := 0; i < len(tarData); i += chunkSize {
+				end := i + chunkSize
+				if end > len(tarData) {
+					end = len(tarData)
+				}
+				_, _ = w.Write(tarData[i:end])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(35 * time.Millisecond)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "exdevai")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseOpt := Options{
+		CurrentVersion:        "0.5.4",
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		TargetPath:            target,
+		StateFile:             filepath.Join(dir, "state.json"),
+		Out:                   io.Discard,
+		APIBase:               srv.URL,
+		NoProxy:               true,
+		ResponseHeaderTimeout: 2 * time.Second,
+		BodyIdleTimeout:       120 * time.Millisecond,
+		LookupEnv:             func(string) string { return "" },
+		HomeDir:               func() (string, error) { return dir, nil },
+		RunGHToken:            func(context.Context) (string, error) { return "", errors.New("no gh") },
+		PostUpgrade:           func(context.Context, string, string) {},
+	}
+
+	// 1) 持续慢速流下载总时长 ~280ms > BodyIdleTimeout(120ms)，仍完整下载并替换成功
+	res, err := Run(context.Background(), baseOpt)
+	if err != nil || !res.Upgraded {
+		t.Fatalf("持续慢速流不应被整包超时掐断: res=%+v err=%v", res, err)
+	}
+	if got, _ := os.ReadFile(target); !bytes.Equal(got, bin) {
+		t.Errorf("慢速流升级产物不符: %q", got)
+	}
+
+	// 2) 半死流（发完响应头后长时间 0 字节）应被空闲读超时及时中止并提示代理选项
+	stallMode = true
+	stallOpt := baseOpt
+	stallOpt.Force = true
+	_, err = Run(context.Background(), stallOpt)
+	var opErr *OpError
+	if !errors.As(err, &opErr) || !strings.Contains(err.Error(), "无数据响应") {
+		t.Fatalf("半死下载流应触发空闲读超时 OpError，实际: %v", err)
+	}
+}
+
+func TestUpgradeProxyRoutingAndNoProxyBypass(t *testing.T) {
+	// 上游 Release 服务器
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/guohub8080/exdevai/releases/latest" {
+			_ = json.NewEncoder(w).Encode(releaseInfo{TagName: "v0.6.0"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	// 本地正向 HTTP 代理服务器：记录命中次数并转发至 upstream
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		fwdReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp, err := http.DefaultTransport.RoundTrip(fwdReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	dir := t.TempDir()
+	baseOpt := Options{
+		CurrentVersion: "0.5.4",
+		CheckOnly:      true,
+		StateFile:      filepath.Join(dir, "state.json"),
+		Out:            io.Discard,
+		APIBase:        upstream.URL,
+		LookupEnv:      func(string) string { return "" },
+		HomeDir:        func() (string, error) { return dir, nil },
+		RunGHToken:     func(context.Context) (string, error) { return "", errors.New("no gh") },
+	}
+
+	// 1) --proxy 强制经过指定代理转发
+	withProxy := baseOpt
+	withProxy.Proxy = proxySrv.URL
+	res, err := Run(context.Background(), withProxy)
+	if err != nil || !res.HasUpdate || proxyHits.Load() == 0 {
+		t.Fatalf("--proxy 应经过代理转发: res=%+v err=%v proxyHits=%d", res, err, proxyHits.Load())
+	}
+
+	// 2) EXDEVAI_PROXY 环境变量生效
+	before := proxyHits.Load()
+	withEnvProxy := baseOpt
+	withEnvProxy.LookupEnv = func(k string) string {
+		if k == EnvProxy {
+			return proxySrv.URL
+		}
+		return ""
+	}
+	res, err = Run(context.Background(), withEnvProxy)
+	if err != nil || !res.HasUpdate || proxyHits.Load() <= before {
+		t.Fatalf("EXDEVAI_PROXY 应经过代理转发: res=%+v err=%v hits=%d->%d", res, err, before, proxyHits.Load())
+	}
+
+	// 3) --no-proxy 绕开失效的 HTTP_PROXY 与 EXDEVAI_PROXY 直接连上游
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	before = proxyHits.Load()
+	directOpt := withEnvProxy
+	directOpt.NoProxy = true
+	res, err = Run(context.Background(), directOpt)
+	if err != nil || !res.HasUpdate || proxyHits.Load() != before {
+		t.Fatalf("--no-proxy 应绕开代理直连成功: res=%+v err=%v hits=%d->%d", res, err, before, proxyHits.Load())
 	}
 }

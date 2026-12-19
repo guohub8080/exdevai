@@ -26,7 +26,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.5.4"
+const Version = "0.5.5"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -60,8 +60,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         表格打印全部内置局部硬约束（在 exdevai.toml 的 [guards] 用 rules = [...] 按需勾选）
   skill print | install [--dir <path>] [--force]
         内置官方 Skill：原样输出到 stdout / 安装到 ~/.agents/skills/exdevai
-  upgrade [--check] [--force] [--repo <owner/name>]
-        从 GitHub Releases 检查并自动升级预编译二进制（强校验 SHA-256，联动刷新全局 Skill 与共享知识库）
+  upgrade [--check] [--force] [--repo <owner/name>] [--proxy <url|direct|env>] [--no-proxy]
+        从 GitHub Releases 检查并自动升级预编译二进制（强校验 SHA-256、响应头+流式空闲超时不误杀慢速直连、支持独立代理开关，联动刷新全局 Skill 与共享知识库）
   version
         打印版本信息
 
@@ -83,6 +83,8 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   EXDEVAI_SHARED_CACHE_DIR=<dir>
                                knowledgebase pull 的远端共享卡缓存目录（默认 ~/.exdevai/shared-knowledgebase）
   EXDEVAI_NO_AUTO_UPGRADE=1    禁用常规命令的 6 小时冷却自动检查与无感自升级
+  EXDEVAI_PROXY=<url|direct|env>
+                               独立控制 exdevai 升级请求的代理（http/https/socks5/socks5h 地址，direct/none 强制直连，env 跟随系统代理）
   EXDEVAI_LOCKS_DIR=<dir>      verify 跨进程资源锁目录（默认 ~/.exdevai/locks）
 `
 
@@ -99,7 +101,7 @@ var commandUsage = map[string]string{
 		"publish [--inbox] [--repo <owner/name>] [--branch <name>] [--pr] [--dry-run] <id> | pull [--repo <owner/name>] [--branch <name>]",
 	"rules":   "用法: exdevai rules list",
 	"skill":   "用法: exdevai skill print | install [--dir <path>] [--force]",
-	"upgrade": "用法: exdevai upgrade [--check] [--force] [--repo <owner/name>]",
+	"upgrade": "用法: exdevai upgrade [--check] [--force] [--repo <owner/name>] [--proxy <url|direct|env>] [--no-proxy]",
 }
 
 // repoFree 是不依赖 Git 仓库根的子命令：knowledgebase / rules / skill / upgrade 都能在任意目录下运行。

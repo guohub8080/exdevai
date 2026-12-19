@@ -454,7 +454,7 @@ func TestRulesListCLI(t *testing.T) {
 		"ts-pkg-no-publish-registry", "ts-pkg-no-npmrc-registry", "ts-pkg-no-link",
 		"ts-pkg-verdaccio", "ts-pkg-verdaccio-probe",
 		"go-path-stdlib", "py-path-stdlib", "rust-path-stdlib", "ts-path-stdlib",
-		"no-manual-path-concat", "no-unfinished-stub",
+		"no-manual-path-concat", "no-unfinished-stub", "rust-sccache-probe",
 	}
 	code, out, errOut := execCLI("", "rules", "list")
 	if code != 0 || errOut != "" {
@@ -716,14 +716,26 @@ func TestKnowledgebaseNeverAbbreviated(t *testing.T) {
 }
 
 func TestInitPresetCLI(t *testing.T) {
-	// 1) 多语言组合初始化 + 提交 + 自检 6/6 全通过闭环（验证生成的 eslint.config.js 自身也通过全部规则）
+	// 1) 多语言组合初始化 + 提交 + 自检 6/6 全通过闭环（验证生成的 eslint.config.js 与 rust-sccache-probe 均通过）
+	// 注入隔离的假 sccache 可执行文件，使测试不依赖宿主是否安装 sccache，在三端均确定通过。
+	fakeSccache := filepath.Join(t.TempDir(), "sccache")
+	if runtime.GOOS == "windows" {
+		fakeSccache += ".exe"
+	}
+	if err := os.WriteFile(fakeSccache, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CI", "")
+	t.Setenv("GITHUB_ACTIONS", "")
+	t.Setenv("RUSTC_WRAPPER", fakeSccache)
+
 	repo := gitutiltest.NewRepo(t)
 	if code, out, errOut := execCLI("", "--root", repo.Root, "init", "--preset", "rust,ts"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] 已创建: eslint.config.js") {
 		t.Fatalf("init --preset rust,ts = (%d, %q, %q)", code, out, errOut)
 	}
 	repo.Git(t, "add", "--", ".")
 	repo.Git(t, "commit", "-q", "-m", "init rust,ts")
-	if code, out, errOut := execCLI("", "--root", repo.Root, "check"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] exdevai check 通过 (6/6)") {
+	if code, out, errOut := execCLI("", "--root", repo.Root, "check"); code != 0 || errOut != "" || !strings.Contains(out, "[OK] exdevai check 通过 (6/6)") || !strings.Contains(out, "rust-sccache-probe") {
 		t.Fatalf("init --preset rust,ts 提交后 check 应 6/6 通过: (%d, %q, %q)", code, out, errOut)
 	}
 

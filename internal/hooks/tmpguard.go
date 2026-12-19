@@ -206,8 +206,16 @@ func pathVariants(p string) []string {
 	if resolved := resolveSymlinkPOSIX(clean); resolved != "" {
 		add(cleanAbsPOSIX(resolved))
 	}
-	// 跨平台词法等价：即使在 Linux/Windows 上也能把 /private/tmp 映射为 /tmp exdevai:allow-tmp
+	// 跨平台词法等价：即使在 Linux/Windows 上也能把 /private/tmp、C:/tmp 映射为 /tmp exdevai:allow-tmp
 	for _, cur := range append([]string(nil), out...) {
+		if isWinDriveAbs(cur) {
+			driveRel := cur[2:]
+			if driveRel == "/tmp" || strings.HasPrefix(driveRel, "/tmp/") || // exdevai:allow-tmp
+				driveRel == "/private/tmp" || strings.HasPrefix(driveRel, "/private/tmp/") { // exdevai:allow-tmp
+				add(driveRel)
+				cur = driveRel
+			}
+		}
 		switch {
 		case cur == "/private/tmp": // exdevai:allow-tmp
 			add("/tmp") // exdevai:allow-tmp

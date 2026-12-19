@@ -8,7 +8,7 @@ import (
 	"github.com/guohub8080/exdevai/internal/upgrade"
 )
 
-// cmdUpgrade 实现 exdevai upgrade [--check] [--force] [--repo <owner/name>]。
+// cmdUpgrade 实现 exdevai upgrade [--check] [--force] [--repo <owner/name>] [--proxy <url|direct|env>] [--no-proxy]。
 // 与 Git 仓库无关，可在任意目录运行。
 func (c *cli) cmdUpgrade(args []string) int {
 	usage := commandUsage["upgrade"]
@@ -16,6 +16,8 @@ func (c *cli) cmdUpgrade(args []string) int {
 		{name: "check", boolean: true},
 		{name: "force", boolean: true},
 		{name: "repo"},
+		{name: "proxy"},
+		{name: "no-proxy", boolean: true},
 	})
 	if err != nil {
 		return cliError(c.stderr, err)
@@ -28,6 +30,8 @@ func (c *cli) cmdUpgrade(args []string) int {
 		Repo:           values["repo"],
 		CheckOnly:      flagOn(values, "check"),
 		Force:          flagOn(values, "force"),
+		Proxy:          values["proxy"],
+		NoProxy:        flagOn(values, "no-proxy"),
 		Out:            c.stdout,
 	})
 	if err == nil {

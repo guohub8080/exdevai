@@ -52,6 +52,8 @@ func check(name, root string, files []string, rc RuleConfig, out io.Writer) ([]F
 		return checkNoManualPathConcat(root, files)
 	case "no-unfinished-stub":
 		return checkNoUnfinishedStub(root, files)
+	case "rust-sccache-probe":
+		return checkRustSccacheProbe(root, out)
 	}
 	if isTSRule(name) {
 		return checkTS(name, root, files)

@@ -525,7 +525,7 @@ func TestInitPresetMulti(t *testing.T) {
 		t.Errorf("rust,ts targets = %q", got)
 	}
 	wantRustTS := []string{
-		"git-lf", "no-tracked-bin", "no-tmp-hardcode", "rust-no-unwrap", "rust-path-stdlib",
+		"git-lf", "no-tracked-bin", "no-tmp-hardcode", "rust-no-unwrap", "rust-path-stdlib", "rust-sccache-probe",
 		"ts-no-lodash", "ts-no-typeof", "ts-no-not-isnil", "ts-no-nullish",
 		"ts-no-nil-compare", "ts-no-undefined-assign", "ts-es-toolkit-import",
 		"ts-path-stdlib",

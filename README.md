@@ -75,7 +75,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
 | `exdevai knowledgebase index \| search \| show \| add \| inbox \| publish \| pull` | 柔性填坑库（本机个人卡 > `pull` 共享缓存 > 二进制离线快照）：支持目录、检索、阅读、投递、审阅、`publish` 安检上传与 `pull` 纯文本增量同步（无需重编二进制，可在任意目录运行） |
 | `exdevai skill print \| install [--dir <path>] [--force]` | 内置官方 Skill：原样输出 / 安装到 `~/.agents/skills/exdevai` |
-| `exdevai upgrade [--check] [--force] [--repo <owner/name>]` | 从 GitHub Releases 检查并自动下载升级预编译二进制（强校验 `checksums.txt` SHA-256，联动刷新全局 Skill 与 `knowledgebase pull`；日常治理命令亦内置 6 小时冷却自动升级，`hook` 与 CI 豁免） |
+| `exdevai upgrade [--check] [--force] [--repo <owner/name>] [--proxy <url\|direct\|env>] [--no-proxy]` | 从 GitHub Releases 检查并自动下载升级预编译二进制（强校验 `checksums.txt` SHA-256；连接/响应头超时 + 流式空闲超时不误杀国内慢速直连；支持 `--proxy` / `--no-proxy` 与 `EXDEVAI_PROXY` 独立代理控制，联动刷新全局 Skill 与 `knowledgebase pull`；日常治理命令内置 6 小时冷却自动升级，`hook` 与 CI 豁免） |
 
 ## 内置局部硬约束（按需勾选）
 
@@ -126,6 +126,7 @@ rules = ["git-lf", "no-tracked-bin", "no-tmp-hardcode", "ts-pkg-verdaccio"]
 | `ts-path-stdlib` | **禁手拼宿主路径（TS/JS）**：`fs.*` / `fsPromises.*`（`readFile*`、`writeFile*`、`appendFile*`、`readdir*`、`mkdir*`、`rm*`、`unlink*`、`stat*`、`existsSync`、`createReadStream`、`createWriteStream`）首参禁含 `/` / `\\` 的模板字符串拼接与 `+ '/'`（改用 `path.join` / `path.resolve`） | 仅检查 I/O 首参；`exdevai:allow-path`；支持 `[rules.<name>]` |
 | `no-manual-path-concat` | **禁手拼宿主路径聚合规则**：勾选一条等价启用以上 4 条原子规则（`go/py/rust/ts-path-stdlib`） | `exdevai:allow-path`；支持 `[rules.no-manual-path-concat]` 限定目录 |
 | `no-unfinished-stub` | **禁未实现代码占位（防烂尾）**：拦截非测试代码中的 Rust `todo!()`/`unimplemented!()`、Go `panic("TODO/not implemented/未实现")`、Python `raise NotImplementedError`、TS/JS `throw new Error("TODO/not implemented")` | 跳过注释/字符串/测试文件及 Rust `#[cfg(test)]` 之后；`exdevai:allow-stub`；支持 `[rules.no-unfinished-stub]` |
+| `rust-sccache-probe` | **Rust 编译缓存强制推荐探针（`--preset rust` 默认启用）**：校验本机已安装 `sccache` 且 Cargo 已启用 `rustc-wrapper = "sccache"`（兼容 `RUSTC_WRAPPER`、`CARGO_BUILD_RUSTC_WRAPPER`、`.cargo/config.toml`、`$CARGO_HOME/config.toml`、`~/.cargo/config.toml`） | `CI=true` / `GITHUB_ACTIONS=true` 自动跳过 |
 
 ## 填坑库 knowledgebase（三层解耦：本机个人 > pull 共享缓存 > 二进制离线兜底）
 
@@ -157,6 +158,7 @@ exdevai knowledgebase publish [--inbox] [--dry-run] [--pr] [--repo owner/name] <
 - `EXDEVAI_SHARED_REPO=<owner/name>`：`knowledgebase publish / pull` 默认目标共享仓库（默认 `guohub8080/exdevai`）。
 - `EXDEVAI_SHARED_CACHE_DIR=<dir>`：`knowledgebase pull` 远端共享卡本地缓存目录（默认 `~/.exdevai/shared-knowledgebase`）。
 - `EXDEVAI_NO_AUTO_UPGRADE=1`：禁用常规命令的 6 小时冷却期自动版本检查与无感自升级。
+- `EXDEVAI_PROXY=<url|direct|env>`：独立控制 `exdevai` 升级请求的代理策略（支持 `http://`、`https://`、`socks5://`、`socks5h://` 代理地址，`direct`/`none`/`off`/`0` 强制直连，或 `env`/`auto` 跟随系统代理；`--no-proxy` / `--proxy` 优先级高于环境变量）。
 - `EXDEVAI_LOCKS_DIR=<dir>`：`verify` 跨进程资源锁目录（默认 `~/.exdevai/locks`）。
 
 全局参数 `--root <dir>` 可显式指定仓库根（默认沿当前目录向上查找最近的 `.git`，兼容 git worktree）。

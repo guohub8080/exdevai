@@ -139,8 +139,8 @@ steps = [
 6. **内置局部硬约束**（仅在 `guards.rules` 非空时执行，同步生效于 `hook pre-commit`）：
    - 清单取自 `git ls-files -z --stage`（排除符号链接与 gitlink，已暂存未提交算已跟踪，文本类跳过 >16 MiB）；命中 `guards.rules_exclude` 任一 glob 的路径不参与文件扫描类规则（`git-lf` 直接检查根 `.gitattributes` 工作区文件，不受 `rules_exclude` 影响）。
    - 默认每条规则最多打印 50 处命中并附 `共 N 处命中` 汇总；传入 `--all-hits` 时输出全部命中不截断（便于存量摸底与清扫）。
-   - 23 条内置规则（每条均可独立勾选，并支持通过 `[rules.<name>]` 为单条规则配置 `include` / `exclude` 或探测 `url`）：
-     - 通用 / 语言基础（6 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）、`no-unfinished-stub`（禁未实现占位：Rust `todo!()`/`unimplemented!()`、Go `panic("TODO/not implemented")`、Python `raise NotImplementedError`、TS/JS `throw new Error("TODO/not implemented")`；跳过注释、字符串、测试文件与 Rust `#[cfg(test)]` 之后，行内 `exdevai:allow-stub` 豁免）。
+   - 24 条内置规则（每条均可独立勾选，并支持通过 `[rules.<name>]` 为单条规则配置 `include` / `exclude` 或探测 `url`）：
+     - 通用 / 语言基础（7 条）：`git-lf`、`no-tracked-bin`、`py-utf8`（行内 `exdevai:allow-utf8`）、`no-tmp-hardcode`（纯字面含注释，行内 `exdevai:allow-tmp`）、`rust-no-unwrap`（纯字面，`#[cfg(test)]` 之后跳过，行内 `exdevai:allow-unwrap`）、`no-unfinished-stub`（禁未实现占位：Rust `todo!()`/`unimplemented!()`、Go `panic("TODO/not implemented")`、Python `raise NotImplementedError`、TS/JS `throw new Error("TODO/not implemented")`；跳过注释、字符串、测试文件与 Rust `#[cfg(test)]` 之后，行内 `exdevai:allow-stub` 豁免）、`rust-sccache-probe`（Rust 多 worktree 编译缓存强制推荐探针，`--preset rust` 默认启用：校验本机已安装 `sccache` 且 Cargo 经环境变量或 `.cargo/config(.toml)` / `$CARGO_HOME` / `~/.cargo` 启用 `rustc-wrapper = "sccache"`，`CI=true`/`GITHUB_ACTIONS=true` 自动跳过）。
      - TypeScript / JavaScript 代码约束（7 条，扫描 `.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`，行级扫描前剔除注释与字符串内容，行内 `exdevai:allow-<规则名>` 豁免）：`ts-no-lodash`（禁 lodash / lodash-es / underscore）、`ts-no-typeof`（禁 `typeof x ===` 类型判断）、`ts-no-not-isnil`（禁 `!isNil(`，改用 `isNotNil`）、`ts-no-nullish`（禁 `??` / `??=`，改用 `defaultTo`）、`ts-no-nil-compare`（禁与 `undefined` / `null` 比较）、`ts-no-undefined-assign`（禁 `= undefined`，改写 `void 0`）、`ts-es-toolkit-import`（禁根 `'es-toolkit'` 导入及经 `es-toolkit/compat` 导入 `es-toolkit/predicate` 已有谓词）。
      - TypeScript 包发包规范与可选本地 Verdaccio 探测（5 条，**仅用于 TypeScript npm 包开发，WebView / Web 应用不启用**）：
        - 3 条原子静态规则可按需单选：`ts-pkg-no-publish-registry`（禁非 private `package.json` 写死 `publishConfig.registry`）、`ts-pkg-no-npmrc-registry`（禁仓库 `.npmrc` 提交凭据或写死私有/本地源）、`ts-pkg-no-link`（禁 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 提交跨仓 `link:` 依赖）；
@@ -215,10 +215,11 @@ steps = [
 - 可在任意目录运行；内置 ≤60 行 `SKILL.md`（`//go:embed`）；`print` 原样输出，`install [--dir <path>] [--force]` 默认幂等安装至 `~/.agents/skills/exdevai/SKILL.md`。
 - 仓库标准对外路径 `skills/exdevai/SKILL.md`（供 `npx skills add -g guohub8080/exdevai` 全局安装或去掉 `-g` 项目级安装，免交互加 `-y`）必须与 `internal/templates/assets/skill/SKILL.md` 保持逐字节一致，由单元测试机械守卫。
 
-### 10. `exdevai upgrade [--check] [--force] [--repo <owner/name>]` 与 6 小时冷却自动升级
+### 10. `exdevai upgrade [--check] [--force] [--repo <owner/name>] [--proxy <url|direct|env>] [--no-proxy]` 与 6 小时冷却自动升级
 - 可在任意目录运行；基于 GitHub Releases 预编译包（`exdevai_<ver>_<os>_<arch>.tar.gz|.zip`）与 `checksums.txt`（SHA-256 强制校验）实现纯标准库自检与安全自升级。
+- **网络超时与独立代理控制**：不设易误杀国内慢速直连的整包 `Client.Timeout`，改为分阶段超时（`DialTimeout=15s`、`TLSHandshakeTimeout=15s`、`ResponseHeaderTimeout=30s` + 流式下载空闲读超时 `BodyIdleTimeout=45s`）；支持独立代理优先级 `--no-proxy` / `--proxy` > `EXDEVAI_PROXY` > 系统 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`（支持 `http://`、`https://`、`socks5://`、`socks5h://`、`direct`/`none`/`off`/`0`、`env`/`auto`；冲突或非法协议返回 `exit 2`）。
 - 跨平台原子替换：Unix 在同目录写临时文件后原子 `Rename`（新 inode 防 macOS Apple Silicon 覆盖写触发签名 `SIGKILL`）；Windows 先将运行中 `.exe` 改名为 `.old` 再落新文件（下次启动自动清理残留 `.old`）；升级成功后联动刷新已安装的全局 `SKILL.md` 并执行 `knowledgebase pull`。
-- 冷却自动升级：执行 `init` / `check` / `scope` / `verify` / `handoff` / `knowledgebase` / `rules` / `skill install` 时，按 `~/.exdevai/version-check.json` 每 6 小时最多静默检查 1 次（发起即刷新时间戳，断网/超时一律静默放行；`hook`、`upgrade`、`version`、`skill print`、CI 环境、`EXDEVAI_NO_AUTO_UPGRADE=1` 与 `go-build` 临时二进制一律豁免）；自动升级后向 `stderr` 打印单行提示并以 `EXDEVAI_NO_AUTO_UPGRADE=1` 无缝转调新二进制执行原参数、透传真实退出码。
+- 冷却自动升级：执行 `init` / `check` / `scope` / `verify` / `handoff` / `knowledgebase` / `rules` / `skill install` 时，按 `~/.exdevai/version-check.json` 每 6 小时最多静默检查 1 次（遵循 `EXDEVAI_PROXY`；发起即刷新时间戳，断网/超时一律静默放行；`hook`、`upgrade`、`version`、`skill print`、CI 环境、`EXDEVAI_NO_AUTO_UPGRADE=1` 与 `go-build` 临时二进制一律豁免）；自动升级后向 `stderr` 打印单行提示并以 `EXDEVAI_NO_AUTO_UPGRADE=1` 无缝转调新二进制执行原参数、透传真实退出码。
 
 ---
 

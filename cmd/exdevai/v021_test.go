@@ -227,10 +227,10 @@ func TestInitAllThenCheckPassesCLI(t *testing.T) {
 	}
 }
 
-// 帮助文本同步 init / handoff 的新选项，版本号为 0.5.4。
+// 帮助文本同步 init / handoff / upgrade 的新选项，版本号为 0.5.5。
 func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
-	if Version != "0.5.4" {
-		t.Errorf("Version = %q, 期望 0.5.4", Version)
+	if Version != "0.5.5" {
+		t.Errorf("Version = %q, 期望 0.5.5", Version)
 	}
 	code, out, errOut := execCLI("", "init", "-h")
 	if code != 0 || errOut != "" {
@@ -250,8 +250,22 @@ func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
 			t.Errorf("handoff 用法应包含 %q: %q", want, out)
 		}
 	}
+	code, out, errOut = execCLI("", "upgrade", "-h")
+	if code != 0 || errOut != "" {
+		t.Fatalf("upgrade -h = (%d, %q, %q)", code, out, errOut)
+	}
+	for _, want := range []string{"--check", "--force", "--repo", "--proxy", "--no-proxy"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("upgrade 用法应包含 %q: %q", want, out)
+		}
+	}
+	// --no-proxy 与 --proxy <url> 冲突报 exit 2
+	code, _, errOut = execCLI("", "upgrade", "--no-proxy", "--proxy", "http://127.0.0.1:7897")
+	if code != 2 || !strings.Contains(errOut, "不可同时指定") {
+		t.Errorf("upgrade 代理冲突应报 exit 2: (%d, %q)", code, errOut)
+	}
 	_, out, _ = execCLI("", "--help")
-	for _, want := range []string{"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架", "claim <id-or-path>", "exdevai_ticket", "doctor", "abort", "--unlock-dependents"} {
+	for _, want := range []string{"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架", "claim <id-or-path>", "exdevai_ticket", "doctor", "abort", "--unlock-dependents", "EXDEVAI_PROXY", "--no-proxy"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("总帮助应说明 %q:\n%s", want, out)
 		}

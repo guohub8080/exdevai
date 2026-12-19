@@ -28,7 +28,7 @@ const DefaultVerdaccioURL = "http://127.0.0.1:4873"
 
 // SupportsPathScope 报告规则 name 是否支持在 [rules.<name>] 中配置 include / exclude 路径范围。
 func SupportsPathScope(name string) bool {
-	return Valid(name) && name != "git-lf" && name != "ts-pkg-verdaccio-probe"
+	return Valid(name) && name != "git-lf" && name != "ts-pkg-verdaccio-probe" && name != "rust-sccache-probe"
 }
 
 // SupportsProbeURL 报告规则 name 是否支持在 [rules.<name>] 中配置 url 探测地址。
@@ -135,6 +135,10 @@ var registry = []Rule{
 	{
 		Name:        "no-unfinished-stub",
 		Description: "禁提交未实现代码占位（Rust todo!/unimplemented!、Go panic(\"TODO/not implemented\")、Python raise NotImplementedError、TS/JS throw new Error(\"TODO/not implemented\")；排除测试文件，行内 exdevai:allow-stub 豁免）",
+	},
+	{
+		Name:        "rust-sccache-probe",
+		Description: "Rust 多 worktree 编译缓存探针：校验本机已安装 sccache 且 Cargo 已启用 rustc-wrapper = \"sccache\"（CI 环境自动跳过）",
 	},
 }
 

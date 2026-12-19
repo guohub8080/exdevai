@@ -40,8 +40,9 @@ steps = [
 	},
 	{
 		name:  PresetRust,
-		rules: []string{"rust-no-unwrap", "rust-path-stdlib"},
+		rules: []string{"rust-no-unwrap", "rust-path-stdlib", "rust-sccache-probe"},
 		verifyBlock: `[verify.rust]
+# Rust 多 worktree 编译缓存：--preset rust 默认启用 rust-sccache-probe（本机需装 sccache 并在 ~/.cargo/config.toml 配 rustc-wrapper = "sccache"，CI 自动跳过）
 # 按需开启资源防锁死（多 AI 并行、防桌面/GPU 卡死时取消注释）：
 # lock = "rust-build"
 # lock_timeout = "5m"

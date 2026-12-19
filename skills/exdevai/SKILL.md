@@ -11,7 +11,7 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 
 | 时机 | 命令 | 用途 |
 |---|---|---|
-| 开工 / 升级 | `exdevai upgrade` | 检查最新 GitHub Release 并自动升级预编译二进制、全局 Skill 与共享经验卡（日常命令亦内置 6h 自动无感升级） |
+| 开工 / 升级 | `exdevai upgrade [--proxy <url\|direct\|env>] [--no-proxy]` | 检查最新 GitHub Release 并自动升级预编译二进制、全局 Skill 与共享经验卡（响应头+流式空闲超时不误杀慢速直连，支持 `EXDEVAI_PROXY` 独立代理；日常命令内置 6h 自动无感升级） |
 | 刷新脚手架 | `exdevai sync` | 安全刷新 `.githooks/*`、项目级 Skill（`sync --skill`）与工单模板，绝不改动 `exdevai.toml` / `AGENTS.md` / `spec/` |
 | 查看工单 | `exdevai handoff status [--json]` | 看清活跃工单状态、`depends_on` 就绪度（`READY`/`WAIT`）、关联 worktree 与僵死告警；`handoff next [--json]` 列出当前可并行派发的最大无冲突工单集 |
 | 认领工单 | `exdevai handoff claim <id> [--worktree] [--commit]` | 校验 `OPEN` 与依赖就绪后创建隔离 worktree、置 `IN_PROGRESS`、刷新 `base_commit` 并写入 `git-dir/exdevai_ticket` 硬绑定（免漏传 `EXDEVAI_TICKET`） |
@@ -40,5 +40,5 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 - 跨平台宿主文件路径一律用标准库拼装（`filepath.Join` / `pathlib.Path` / `PathBuf` / `path.join`），对应内置规则 `go/py/rust/ts-path-stdlib` 与聚合规则 `no-manual-path-concat`（确属例外行内标注 `exdevai:allow-path`）。
 - 重型编译 / 单测调试优先走 `exdevai verify <target>`（临时单条命令用 `exdevai verify <target> -- <cmd...>` 复用资源保护），按需在 `exdevai.toml` 配置 `lock`、`lock_timeout`、`low_priority = true`、`timeout`（超时强杀退出码 124）与 `env`（限并发线程）。
 - 资源边界：`exdevai` 无法硬切驱动层 GPU 算力、控制内存 OOM，也管不到绕过 `verify` 的裸 `cargo` 与 IDE 后台 `rust-analyzer`；遇编译卡死、OOM 或多 worktree 冷编译慢时，先 `exdevai knowledgebase search rust` 再提示用户在 `~/.cargo/config.toml` 限制 `[build] jobs`、配 `sccache`、隔离 `rust-analyzer` 的 `target-dir`，并用 `lock = "gpu"` + `RUST_TEST_THREADS = "1"` 串行化 GPU 测试。
-- 约束按项目自选：每个仓库在 `exdevai.toml` 显式勾选自身要受的规则（`[project].conventions`、`[guards].rules`、`[rules.<name>]` 目录范围、`[agents].check_size`），未勾选的不强加；TS npm 包用 `--preset ts-pkg`（含 `ts-pkg-verdaccio` 与三条原子规则，按需勾选 `ts-pkg-verdaccio-probe` 探测本地 Verdaccio），WebView / Web 应用用 `--preset ts`。
+- 约束按项目自选：每个仓库在 `exdevai.toml` 显式勾选自身要受的规则（`[project].conventions`、`[guards].rules`、`[rules.<name>]` 目录范围、`[agents].check_size`），未勾选的不强加；Rust 用 `--preset rust`（默认含 `rust-sccache-probe` 强制推荐 `sccache` 缓存，CI 自动跳过），TS npm 包用 `--preset ts-pkg`（含 `ts-pkg-verdaccio` 与三条原子规则，按需勾选 `ts-pkg-verdaccio-probe`），WebView / Web 应用用 `--preset ts`。
 - 子命令用法见 `exdevai --help`，内置规则见 `exdevai rules list`。
