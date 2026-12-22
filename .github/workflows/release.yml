@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     name: release
@@ -87,8 +91,12 @@ jobs:
         run: |
           set -eu
           TAG="${{ steps.check.outputs.tag }}"
-          gh release create "$TAG" dev_temp/release_dist/* \
-            --target "$GITHUB_SHA" \
-            --title "$TAG" \
-            --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，跳过重复发布。"
+          else
+            gh release create "$TAG" dev_temp/release_dist/* \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
+          fi
           rm -rf dev_temp
