@@ -33,9 +33,10 @@ var presetRegistry = []presetSpec{
 		name:  PresetGo,
 		rules: []string{"go-path-stdlib"},
 		verifyBlock: `[verify.go]
+# 默认启用跨 worktree 输入指纹缓存与 Go 原生 GOCACHE 包级增量测试缓存；传 ` + "`exdevai verify go --full`" + ` 强制跑 -count=1 全量测试
 steps = [
-  { cmd = "go vet ./..." },
-  { cmd = "go test -count=1 ./..." },
+  { cmd = "go vet ./...", inputs = ["go.mod", "go.sum", "**/*.go"] },
+  { cmd = "go test ./...", full_cmd = "go test -count=1 ./...", inputs = ["go.mod", "go.sum", "**/*.go", "**/testdata/**"] },
 ]`,
 	},
 	{
@@ -43,6 +44,7 @@ steps = [
 		rules: []string{"rust-no-unwrap", "rust-path-stdlib", "rust-sccache-probe"},
 		verifyBlock: `[verify.rust]
 # Rust 多 worktree 编译缓存：--preset rust 默认启用 rust-sccache-probe（本机需装 sccache 并在 ~/.cargo/config.toml 配 rustc-wrapper = "sccache"，CI 自动跳过）
+# 如已安装 cargo-nextest 可将 cargo test 换为 cargo nextest run
 # 按需开启资源防锁死（多 AI 并行、防桌面/GPU 卡死时取消注释）：
 # lock = "rust-build"
 # lock_timeout = "5m"
@@ -50,8 +52,8 @@ steps = [
 # timeout = "10m"
 # env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
 steps = [
-  { cmd = "cargo clippy --all-targets -- -D warnings" },
-  { cmd = "cargo test" },
+  { cmd = "cargo clippy --all-targets -- -D warnings", inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**", "**/Cargo.toml", "**/build.rs", "**/*.rs", "**/src/**", "**/tests/**", "**/benches/**", "**/examples/**"] },
+  { cmd = "cargo test", inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**", "**/Cargo.toml", "**/build.rs", "**/*.rs", "**/src/**", "**/tests/**", "**/benches/**", "**/examples/**", "**/testdata/**", "**/fixtures/**"] },
 ]`,
 	},
 	{
@@ -59,7 +61,7 @@ steps = [
 		rules: []string{"py-utf8", "py-path-stdlib"},
 		verifyBlock: `[verify.py]
 steps = [
-  { cmd = "pytest" },
+  { cmd = "pytest", inputs = ["pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini", "uv.lock", "poetry.lock", "requirements*.txt", "**/*.py", "**/testdata/**", "**/fixtures/**"] },
 ]`,
 	},
 	{
@@ -71,8 +73,9 @@ steps = [
 		},
 		verifyBlock: `[verify.ts]
 steps = [
-  { cmd = "npx eslint ." },
-  { cmd = "npx tsc --noEmit" },
+  { cmd = "npx eslint .", inputs = ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "eslint.config.*", "tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"] },
+  { cmd = "npx tsc --noEmit", inputs = ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"] },
+  # { cmd = "npx vitest run", changed_cmd = "npx vitest run --changed {{base_commit}} --passWithNoTests", inputs = ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "tsconfig*.json", "vitest.config.*", "vite.config.*", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"] },
 ]`,
 	},
 	{
@@ -84,8 +87,9 @@ steps = [
 		},
 		verifyBlock: `[verify.ts]
 steps = [
-  { cmd = "npx eslint ." },
-  { cmd = "npx tsc --noEmit" },
+  { cmd = "npx eslint .", inputs = ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "eslint.config.*", "tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"] },
+  { cmd = "npx tsc --noEmit", inputs = ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"] },
+  # { cmd = "npx vitest run", changed_cmd = "npx vitest run --changed {{base_commit}} --passWithNoTests", inputs = ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "tsconfig*.json", "vitest.config.*", "vite.config.*", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"] },
 ]
 
 # 仅用于 TypeScript npm 包开发（WebView / Web 应用请用 --preset ts，不启用本目标与 ts-pkg-*）

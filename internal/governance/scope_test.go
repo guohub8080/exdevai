@@ -407,3 +407,68 @@ func TestScopeWorktreeBindingPriority(t *testing.T) {
 		t.Fatalf("绑定工单不存在时应回退到唯一 IN_PROGRESS 工单 w-002: (%v, %v)\n%s", ok, err, out)
 	}
 }
+
+func TestResolveVerifyBaseCommit(t *testing.T) {
+	repo := newSandbox(t)
+	sha1 := repo.HEAD(t)
+	repo.Write(t, "f2.txt", "2\n")
+	sha2 := repo.Commit(t, "second", "f2.txt")
+
+	// 1) 无活跃工单 → ""
+	if got := ResolveVerifyBaseCommit(repo.Root, ""); got != "" {
+		t.Fatalf("无活跃工单应返回空串，实际 %q", got)
+	}
+
+	// 2) 唯一一张 IN_PROGRESS 工单 → 返回其 base_commit
+	relA := writeTicket(t, repo, "t-a", "IN_PROGRESS", nil, []string{"cmd/**"}, "")
+	patchTicket(t, repo, relA, "base_commit: "+sha2, "base_commit: "+sha1)
+	if got := ResolveVerifyBaseCommit(repo.Root, ""); got != sha1 {
+		t.Fatalf("唯一 IN_PROGRESS 工单期望 %q，实际 %q", sha1, got)
+	}
+
+	// 3) 多张 IN_PROGRESS 且无绑定/无 env → 静默返回 ""（绝不报错）
+	relB := writeTicket(t, repo, "t-b", "IN_PROGRESS", nil, []string{"docs/**"}, "")
+	if got := ResolveVerifyBaseCommit(repo.Root, ""); got != "" {
+		t.Fatalf("多张 IN_PROGRESS 无绑定应静默返回空串，实际 %q", got)
+	}
+
+	// 4) 工作树绑定 t-a → 返回 sha1；绑定工单处于 PARTIAL_VERIFIED / READY_FOR_REVIEW 同样命中
+	if _, err := BindTicket(repo.Root, "t-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveVerifyBaseCommit(repo.Root, ""); got != sha1 {
+		t.Fatalf("绑定 t-a 期望 %q，实际 %q", sha1, got)
+	}
+	for _, st := range []string{"PARTIAL_VERIFIED", "READY_FOR_REVIEW"} {
+		patchTicket(t, repo, relA, "status: IN_PROGRESS", "status: "+st)
+		if got := ResolveVerifyBaseCommit(repo.Root, ""); got != sha1 {
+			t.Errorf("绑定工单状态为 %s 时应命中 %q，实际 %q", st, sha1, got)
+		}
+		patchTicket(t, repo, relA, "status: "+st, "status: IN_PROGRESS")
+	}
+
+	// 5) 绑定工单为 OPEN 时忽略绑定，回退到唯一 IN_PROGRESS（t-b -> sha2）
+	patchTicket(t, repo, relA, "status: IN_PROGRESS", "status: OPEN")
+	if got := ResolveVerifyBaseCommit(repo.Root, ""); got != sha2 {
+		t.Fatalf("绑定工单为 OPEN 时应回退到唯一 IN_PROGRESS(t-b=%q)，实际 %q", sha2, got)
+	}
+	patchTicket(t, repo, relA, "status: OPEN", "status: IN_PROGRESS")
+
+	// 6) envTicket 优先于绑定文件；envTicket 指向不存在工单时静默返回 ""（不穿透到绑定工单）
+	if got := ResolveVerifyBaseCommit(repo.Root, "t-b"); got != sha2 {
+		t.Fatalf("envTicket=t-b 应优先返回 %q，实际 %q", sha2, got)
+	}
+	if got := ResolveVerifyBaseCommit(repo.Root, "nonexistent-ticket"); got != "" {
+		t.Fatalf("envTicket 指向不存在工单应静默返回空串，实际 %q", got)
+	}
+
+	// 7) 非法 SHA 或仓库中不存在的 SHA 均返回 ""
+	patchTicket(t, repo, relB, "base_commit: "+sha2, "base_commit: deadbeef")
+	if got := ResolveVerifyBaseCommit(repo.Root, "t-b"); got != "" {
+		t.Errorf("不存在的 commit SHA 应返回空串，实际 %q", got)
+	}
+	patchTicket(t, repo, relB, "base_commit: deadbeef", "base_commit: --evil")
+	if got := ResolveVerifyBaseCommit(repo.Root, "t-b"); got != "" {
+		t.Errorf("非法 SHA 应返回空串，实际 %q", got)
+	}
+}

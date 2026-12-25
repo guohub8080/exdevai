@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -227,10 +228,10 @@ func TestInitAllThenCheckPassesCLI(t *testing.T) {
 	}
 }
 
-// 帮助文本同步 init / handoff / upgrade 的新选项，版本号为 0.5.5。
+// 帮助文本同步 init / handoff / upgrade / verify 的新选项，版本号为 0.5.6。
 func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
-	if Version != "0.5.5" {
-		t.Errorf("Version = %q, 期望 0.5.5", Version)
+	if Version != "0.5.6" {
+		t.Errorf("Version = %q, 期望 0.5.6", Version)
 	}
 	code, out, errOut := execCLI("", "init", "-h")
 	if code != 0 || errOut != "" {
@@ -239,6 +240,15 @@ func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
 	for _, want := range []string{"--hooks", "--activate-hooks", "--skill", "--agents", "--spec", "--all", "--force"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("init 用法应包含 %q: %q", want, out)
+		}
+	}
+	code, out, errOut = execCLI("", "verify", "-h")
+	if code != 0 || errOut != "" {
+		t.Fatalf("verify -h = (%d, %q, %q)", code, out, errOut)
+	}
+	for _, want := range []string{"--full", "EXDEVAI_VERIFY_FULL", "--dir"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("verify 用法应包含 %q: %q", want, out)
 		}
 	}
 	code, out, errOut = execCLI("", "handoff", "-h")
@@ -265,9 +275,54 @@ func TestHelpMentionsInitOptionsAndVersion(t *testing.T) {
 		t.Errorf("upgrade 代理冲突应报 exit 2: (%d, %q)", code, errOut)
 	}
 	_, out, _ = execCLI("", "--help")
-	for _, want := range []string{"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks", "--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架", "claim <id-or-path>", "exdevai_ticket", "doctor", "abort", "--unlock-dependents", "EXDEVAI_PROXY", "--no-proxy"} {
+	for _, want := range []string{
+		"--all 等价于 --hooks --skill --agents --spec", "激活钩子仍需显式 --activate-hooks",
+		"--agents 生成极简 AGENTS.md 骨架", "--spec 生成极简 spec/README.md 规格骨架",
+		"claim <id-or-path>", "exdevai_ticket", "doctor", "abort", "--unlock-dependents",
+		"EXDEVAI_PROXY", "--no-proxy",
+		"verify <target> [--full]", "EXDEVAI_VERIFY_FULL", "EXDEVAI_BASE_COMMIT", "EXDEVAI_VERIFY_CACHE_DIR",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("总帮助应说明 %q:\n%s", want, out)
 		}
 	}
+}
+
+func TestVerifyFullAndCacheCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("步骤命令按 POSIX shell 语法编写")
+	}
+	repo := gitutiltest.NewRepo(t)
+	logFile := filepath.Join(t.TempDir(), "cli-verify.log")
+	repo.Write(t, ".gitignore", "dev_temp/\n")
+	repo.Write(t, "main.go", "package main\nfunc main() {}\n")
+	repo.Write(t, "exdevai.toml", fmt.Sprintf(`
+[verify.go]
+steps = [
+  { cmd = "echo CMD >> '%s'", full_cmd = "echo FULL >> '%s'", inputs = ["**/*.go"] },
+]
+`, logFile, logFile))
+	repo.Commit(t, "init", ".gitignore", "main.go", "exdevai.toml")
+
+	// 1) 首跑执行 cmd
+	code, out, errOut := execCLI("", "--root", repo.Root, "verify", "go")
+	if code != 0 || errOut != "" || strings.Contains(out, "CACHED") || !strings.Contains(out, "==> [1] OK (") {
+		t.Fatalf("首跑 verify go = (%d, %q, %q)", code, out, errOut)
+	}
+	// 2) 二次跑命中 CACHED
+	code, out, errOut = execCLI("", "--root", repo.Root, "verify", "go")
+	if code != 0 || errOut != "" || !strings.Contains(out, "] CACHED (") {
+		t.Fatalf("二次 verify go 应命中 CACHED: (%d, %q, %q)", code, out, errOut)
+	}
+	// 3) --full 强制重跑 full_cmd
+	code, out, errOut = execCLI("", "--root", repo.Root, "verify", "go", "--full")
+	if code != 0 || errOut != "" || strings.Contains(out, "CACHED") || !strings.Contains(out, "echo FULL >>") {
+		t.Fatalf("verify go --full = (%d, %q, %q)", code, out, errOut)
+	}
+	if data := strings.TrimSpace(string(readFile(t, logFile))); data != "CMD\nFULL" {
+		t.Errorf("CLI 执行日志 = %q, 期望 %q", data, "CMD\nFULL")
+	}
+	// 4) --full 为布尔选项，带值报 exit 2
+	code, out, errOut = execCLI("", "--root", repo.Root, "verify", "go", "--full=1")
+	expectUsage(t, "verify --full 带值", code, out, errOut, "用法: exdevai verify")
 }

@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/guohub8080/exdevai/internal/glob"
 )
 
 // Runner 绑定一个仓库根。
@@ -136,6 +138,24 @@ func GitDir(root string) (string, error) {
 	dir := strings.TrimSpace(string(out))
 	if dir == "" {
 		return "", errors.New("git rev-parse --git-dir 返回空路径")
+	}
+	p := filepath.FromSlash(dir)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// GitCommonDir 返回仓库公共 git 目录的绝对路径：
+// 主工作树与任意关联 git worktree 均指向同一个公共 .git 目录，用于跨 worktree 共享状态（如 verify 指纹缓存）。
+func GitCommonDir(root string) (string, error) {
+	out, err := New(root).Output("rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	dir := strings.TrimSpace(string(out))
+	if dir == "" {
+		return "", errors.New("git rev-parse --git-common-dir 返回空路径")
 	}
 	p := filepath.FromSlash(dir)
 	if !filepath.IsAbs(p) {
@@ -510,6 +530,31 @@ func ParseLsFilesStageZ(out []byte) []string {
 		}
 	}
 	return names
+}
+
+// CandidateInputFiles 返回仓库内用于门禁输入指纹采集的候选文件路径列表：
+// 覆盖全部已跟踪文件（含工作区已删除但仍在索引中的文件）与未被 .gitignore 忽略的新增未跟踪文件，
+// 自动排除 target/、node_modules/、dev_temp/ 等忽略目录；统一 POSIX `/` 归一化、去重并按字典序排序。
+func CandidateInputFiles(root string) ([]string, error) {
+	out, err := New(root).Output("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	raw := ParseZNames(out)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(raw))
+	names := make([]string, 0, len(raw))
+	for _, p := range raw {
+		norm := glob.ToPOSIX(p)
+		if !seen[norm] {
+			seen[norm] = true
+			names = append(names, norm)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // SetConfig 把 key 写入 root 仓库的本地 git config。

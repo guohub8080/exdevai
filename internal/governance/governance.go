@@ -286,6 +286,55 @@ func InProgressTickets(root string) ([]*TicketFile, error) {
 	return out, nil
 }
 
+// ResolveVerifyBaseCommit 按优先级非阻塞解析当前活跃工单的 base_commit，供 exdevai verify 注入与增量命令使用：
+//  1. envTicket（非空时通过 ResolveTicket 加载；加载失败静默返回 ""）
+//  2. 当前工作树 <git-dir>/exdevai_ticket 绑定的活跃工单（存在且处于 IN_PROGRESS / PARTIAL_VERIFIED / READY_FOR_REVIEW）
+//  3. handoffs/active/ 下唯一一张 IN_PROGRESS 工单（0 张或多于 1 张均静默返回 ""）
+//
+// 最终结果须通过 gitutil.IsValidSHA 与 gitutil.CommitExists 校验，否则返回 ""，绝不阻断 verify。
+func ResolveVerifyBaseCommit(root, envTicket string) string {
+	if strings.TrimSpace(envTicket) != "" {
+		tf, found, err := ResolveTicket(root, envTicket)
+		if err != nil || !found {
+			return ""
+		}
+		return validVerifyBaseCommit(root, tf.T.BaseCommit)
+	}
+	if id, ok, err := ReadBoundTicket(root); err == nil && ok {
+		cleanID := strings.TrimSuffix(id, ".md")
+		if cleanID != "" && !strings.ContainsAny(cleanID, `/\`) && !strings.Contains(cleanID, "..") {
+			rel := activeDir + "/" + cleanID + ".md"
+			abs := filepath.Join(root, filepath.FromSlash(rel))
+			if fileExists(abs) {
+				tf := &TicketFile{Rel: rel, Abs: abs}
+				if err := tf.Load(); err == nil {
+					switch tf.T.Status {
+					case frontmatter.StatusInProgress, frontmatter.StatusPartialVerified, frontmatter.StatusReadyForReview:
+						return validVerifyBaseCommit(root, tf.T.BaseCommit)
+					}
+				}
+			}
+		}
+	}
+	inProgress, err := InProgressTickets(root)
+	if err != nil || len(inProgress) != 1 {
+		return ""
+	}
+	return validVerifyBaseCommit(root, inProgress[0].T.BaseCommit)
+}
+
+func validVerifyBaseCommit(root, base string) string {
+	base = strings.TrimSpace(base)
+	if !gitutil.IsValidSHA(base) {
+		return ""
+	}
+	ok, err := gitutil.CommitExists(root, base)
+	if err != nil || !ok {
+		return ""
+	}
+	return base
+}
+
 // ---- check ----
 
 // ticketDoc 是已解析的工单文档。

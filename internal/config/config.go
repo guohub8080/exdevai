@@ -65,12 +65,18 @@ type Guards struct {
 	RuleConfigs          map[string]rules.RuleConfig // 可选单条规则自选范围与参数（[rules.<name>]）
 }
 
+// BaseCommitPlaceholder 是 changed_cmd 中用于替换为当前活跃工单 base_commit 的占位符。
+const BaseCommitPlaceholder = "{{base_commit}}"
+
 // Step 是一条门禁命令。
 type Step struct {
-	Cmd     string // 命令行；dir 为空时在仓库根执行，相对路径基于仓库根
-	Dir     string
-	OS      []string      // 可选操作系统白名单（规范化为 GOOS：darwin / linux / windows）；空表示全平台执行
-	Timeout time.Duration // 可选单步超时（<=0 时继承 VerifyTarget.Timeout）
+	Cmd        string   // 命令行；dir 为空时在仓库根执行，相对路径基于仓库根
+	ChangedCmd string   // 可选增量命令（非 --full 且存在活跃工单 base_commit 时优先选用，支持 {{base_commit}}）
+	FullCmd    string   // 可选全量命令（--full 或 EXDEVAI_VERIFY_FULL=1 时优先选用）
+	Inputs     []string // 可选非空 POSIX glob 数组：开启跨 worktree 步骤输入指纹缓存
+	Dir        string
+	OS         []string      // 可选操作系统白名单（规范化为 GOOS：darwin / linux / windows）；空表示全平台执行
+	Timeout    time.Duration // 可选单步超时（<=0 时继承 VerifyTarget.Timeout）
 }
 
 // NormalizeOS 校验并规范化门禁步骤的 os 名称（严格小写：darwin、macos→darwin、linux、windows）。
@@ -981,10 +987,41 @@ func buildStep(target string, idx int, t *table) (Step, error) {
 				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 %s 期望字符串，实际为 %s", target, idx, k, v.describe())
 			}
 			if k == "cmd" {
+				if strings.Contains(v.str, BaseCommitPlaceholder) {
+					return st, t.errf(k, "[verify.%s].steps 第 %d 项的 cmd 禁止包含 %s（无活跃工单或 --full 时无基线提交，增量占位符请写在 changed_cmd 中）", target, idx, BaseCommitPlaceholder)
+				}
 				st.Cmd = v.str
 			} else {
 				st.Dir = v.str
 			}
+		case "changed_cmd":
+			if !v.is("string") {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 changed_cmd 期望字符串，实际为 %s", target, idx, v.describe())
+			}
+			if strings.TrimSpace(v.str) == "" {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 changed_cmd 须为非空字符串（不启用请省略该键）", target, idx)
+			}
+			st.ChangedCmd = v.str
+		case "full_cmd":
+			if !v.is("string") {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 full_cmd 期望字符串，实际为 %s", target, idx, v.describe())
+			}
+			if strings.TrimSpace(v.str) == "" {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 full_cmd 须为非空字符串（不启用请省略该键）", target, idx)
+			}
+			if strings.Contains(v.str, BaseCommitPlaceholder) {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 full_cmd 禁止包含 %s（全量模式无基线提交，增量占位符请写在 changed_cmd 中）", target, idx, BaseCommitPlaceholder)
+			}
+			st.FullCmd = v.str
+		case "inputs":
+			pats, err := t.globArray(k, fmt.Sprintf("[verify.%s].steps 第 %d 项的 inputs", target, idx))
+			if err != nil {
+				return st, err
+			}
+			if len(pats) == 0 {
+				return st, t.errf(k, "[verify.%s].steps 第 %d 项的 inputs 数组不能为空（不启用缓存请省略 inputs）", target, idx)
+			}
+			st.Inputs = pats
 		case "os":
 			oses, err := parseStepOS(target, idx, t, k)
 			if err != nil {
@@ -998,7 +1035,7 @@ func buildStep(target string, idx int, t *table) (Step, error) {
 			}
 			st.Timeout = d
 		default:
-			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd、dir、os 与 timeout）", target, idx, k)
+			return st, t.errf(k, "[verify.%s].steps 第 %d 项含未知键 %q（仅支持 cmd、changed_cmd、full_cmd、inputs、dir、os 与 timeout）", target, idx, k)
 		}
 	}
 	if strings.TrimSpace(st.Cmd) == "" {

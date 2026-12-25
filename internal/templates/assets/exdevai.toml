@@ -17,9 +17,10 @@ block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /priv
 # 跨平台门禁目标：可定义任意多个（如 [verify.docs]、[verify.go]、[verify.all]），用 `exdevai verify <target>` 执行
 # 单条 step 可选 dir = "子目录" 与 os = "macos" / ["macos", "linux"]（不匹配的平台自动跳过）
 [verify.go]
+# 默认启用跨 worktree 输入指纹缓存与 Go 原生 GOCACHE 包级增量测试缓存；传 `exdevai verify go --full` 强制跑 -count=1 全量测试
 steps = [
-  { cmd = "go vet ./..." },                 # dir 省略或 "" 表示仓库根；相对路径基于仓库根
-  { cmd = "go test -count=1 ./...", dir = "" },
+  { cmd = "go vet ./...", inputs = ["go.mod", "go.sum", "**/*.go"] },
+  { cmd = "go test ./...", full_cmd = "go test -count=1 ./...", inputs = ["go.mod", "go.sum", "**/*.go", "**/testdata/**"] },
 ]
 
 [verify.docs]

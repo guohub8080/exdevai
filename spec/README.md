@@ -73,8 +73,9 @@ rules_exclude = []               # 可选 POSIX glob 数组：文件扫描类内
 # prepend_path = ["./scripts/bin"] # 可选前置加入 PATH 的目录列表（按顺序前置；机器私有路径建议写进未入库的 dev_temp/exdevai.local.toml）
 # env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
 steps = [
-  { cmd = "go vet ./...", dir = "" },          # dir 省略或 "" 表示仓库根；相对路径基于仓库根
-  { cmd = "go test -count=1 ./...", dir = "", os = ["macos", "linux"] }, # os 可选：单串或数组（darwin/macos/linux/windows），不匹配自动跳过；也可配单步 timeout
+  { cmd = "go vet ./...", dir = "", inputs = ["go.mod", "go.sum", "**/*.go"] }, # inputs 可选：非空 POSIX glob 数组，开启跨 worktree SHA-256 指纹跳过缓存
+  { cmd = "go test ./...", full_cmd = "go test -count=1 ./...", dir = "", os = ["macos", "linux"], inputs = ["go.mod", "go.sum", "**/*.go", "**/testdata/**"] },
+  # { cmd = "npx vitest run", changed_cmd = "npx vitest run --changed {{base_commit}} --passWithNoTests", inputs = ["package.json", "tsconfig*.json", "**/*.ts"] },
 ]
 ```
 
@@ -84,7 +85,7 @@ steps = [
 - 节头 `[section]` 与两段节头 `[verify.<target>]`；
 - 标量键值：整数（`180`）、布尔（`true`/`false`）、字符串（双引号/单引号）；
 - 字符串数组：`key = ["a", "b"]`（支持跨多行，允许尾逗号）；
-- 内联表与内联表数组：`env = { KEY = "VAL" }` 与 `steps = [ { cmd = "...", dir = "...", os = "macos", timeout = "5m" }, ... ]`（支持跨多行，允许尾逗号，`dir`/`os`/`timeout` 可省略；`os` 支持单字符串或非空字符串数组）；
+- 内联表与内联表数组：`env = { KEY = "VAL" }` 与 `steps = [ { cmd = "...", changed_cmd = "...", full_cmd = "...", inputs = ["..."], dir = "...", os = "macos", timeout = "5m" }, ... ]`（支持跨多行，允许尾逗号，`changed_cmd`/`full_cmd`/`inputs`/`dir`/`os`/`timeout` 可省略；`os` 支持单字符串或非空字符串数组；`inputs` 须为非空合法 POSIX glob 字符串数组；`cmd` 与 `full_cmd` 禁止含 `{{base_commit}}` 占位符，仅 `changed_cmd` 允许使用）；
 - 重复键、未知节/未知键、或未闭合引号/括号均按配置错误明确报错（exit 2，宁严勿松，防止拼写错误静默放过）。
 
 ---
@@ -108,7 +109,7 @@ steps = [
 - 传入 `--agents` 时：在仓库根幂等生成极简通用 `AGENTS.md` 骨架（≤45 行，含 `exdevai check / scope / verify / handoff / knowledgebase` 入口），供新项目冷启动（同时受本仓 `check` 子目录上限约束）。
 - 传入 `--spec` 时：在仓库根幂等生成极简通用 `spec/README.md` 骨架（≤30 行，阐明其与 `AGENTS.md` / `docs/` / `handoffs/` 的职责边界，供新项目对齐工单默认 `readonly_specs`；已有文件未传 `--force` 不覆盖）。
 - 传入 `--all` 时：等价于同时开启 `--hooks --skill --agents --spec`（不自动修改 git config，需激活钩子时显式加 `--activate-hooks`）。
-- 传入 `--preset <go|rust|py|ts|ts-pkg[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；其中 `ts` 面向 Web / WebView / 前端应用，`ts-pkg` 仅面向发布的 TypeScript npm 包（在 `ts` 基础上追加 `ts-pkg-verdaccio` 与 `[verify.pack]`，不可与 `ts` 同时指定）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（含 `ts` 或 `ts-pkg` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复、重叠或含空项的预设报错 `exit 2` 且不写入文件。
+- 传入 `--preset <go|rust|py|ts|ts-pkg[,...]>` 时：支持逗号自由组合多语言原子预设（如 `--preset rust,ts`、`--preset go,py`）；其中 `ts` 面向 Web / WebView / 前端应用，`ts-pkg` 仅面向发布的 TypeScript npm 包（在 `ts` 基础上追加 `ts-pkg-verdaccio` 与 `[verify.pack]`，不可与 `ts` 同时指定）；新建 `exdevai.toml` 自动启用通用底座规则（`git-lf`、`no-tracked-bin`、`no-tmp-hardcode`）+ 所选语言规则，仅生成 `[verify.docs]` 与所选语言各自的 `[verify.<lang>]`（各语言门禁默认声明 `inputs` 跨 worktree 指纹缓存，Go 默认走原生 `GOCACHE` 包级缓存 `go test ./...` + `full_cmd = "go test -count=1 ./..."`，TS 附开箱可取消注释的 Vitest `--changed {{base_commit}}` 增量单测模板，Rust 附 `cargo nextest` 提示；含 `ts` 或 `ts-pkg` 时额外生成 `eslint.config.js`）；若 `exdevai.toml` 或 `eslint.config.js` 已存在且未传 `--force`，保持不覆盖并提示需手动补充的配置；未知、重复、重叠或含空项的预设报错 `exit 2` 且不写入文件。
 
 ### 1.5 `exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]`
 - 专为老仓库升级 `exdevai` 后的脚手架刷新设计：只同步托管文件（`.githooks/*`、`.agents/skills/exdevai/SKILL.md`、`handoffs/TEMPLATE.md`、`handoffs/README.md`），**绝不改动** `exdevai.toml`、`AGENTS.md`、`spec/`、`.gitignore` 与活跃工单；内容与权限均已是最新时跳过。
@@ -157,18 +158,26 @@ steps = [
   - 传入 `--commits`：逐个验证 commit 存在后用 `git diff-tree --no-commit-id --name-only -r -m --root -z <sha>` 汇总 ∪ `git status --porcelain=v1 -z -uall`。
 - 仅放行被选中的工单文件自身（统一 POSIX 相对路径比对）；默认 `base_commit..HEAD` 模式下，来自历史提交的其他工单文件（`handoffs/active/*.md`、`handoffs/archive/*.md`）自动忽略并打 `[INFO]` 提示，避免 Planner 同批次签发或归档工单造成基线误报（工作区改动与显式 `--commits` 仍严格拦检非本单文件），其余任何路径不匹配 `writable_paths` 则打印全部越界路径并返回 `1`。
 
-### 4. `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]`
-- 从 `exdevai.toml` 读取 `[verify.<target>]`（含可选字段 `lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`；`lock_timeout` 未配 `lock` 按配置错误 `exit 2`）与 `steps`，并在仓库内存在 `dev_temp/exdevai.local.toml`（已被 `.gitignore` 忽略、不入库）时自动叠加本机 `[verify]` / `[verify.<target>]` 环境覆盖（禁止在本地覆盖文件里修改 `[guards]` / `[agents]` 等治理节）；未定义该 target 时列出可用 targets 并返回 `2`。
+### 4. `exdevai verify <target> [--full] [--dir <subdir>] [-- <cmd> [args...]]`
+- 从 `exdevai.toml` 读取 `[verify.<target>]`（含可选字段 `lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`；`lock_timeout` 未配 `lock` 按配置错误 `exit 2`）与 `steps`（单步可选 `changed_cmd`、`full_cmd`、`inputs`、`dir`、`os`、`timeout`），并在仓库内存在 `dev_temp/exdevai.local.toml`（已被 `.gitignore` 忽略、不入库）时自动叠加本机 `[verify]` / `[verify.<target>]` 环境覆盖（禁止在本地覆盖文件里修改 `[guards]` / `[agents]` 等治理节）；未定义该 target 时列出可用 targets 并返回 `2`。
+- **全量开关与基线注入**：
+  - 传入 `--full` 或环境变量 `EXDEVAI_VERIFY_FULL=1`（或 `true`）时进入全量模式：跳过读取步骤输入指纹缓存、忽略 `changed_cmd`、优先选用单步 `full_cmd`（未配则用 `cmd`）、向子进程注入 `EXDEVAI_VERIFY_FULL=1`，且配置了 `inputs` 的步骤在全量执行通过（`rc=0`）后刷新跨 worktree 共享缓存基线。
+  - 自动解析当前活跃工单的 `base_commit`（优先级：`[verify.<target>].env.EXDEVAI_BASE_COMMIT` > 宿主 `EXDEVAI_BASE_COMMIT` > `EXDEVAI_TICKET` > 当前 `<git-dir>/exdevai_ticket` 绑定的活跃工单 > 仓库唯一 `IN_PROGRESS` 工单；均须通过 `IsValidSHA` 且在当前仓库 `CommitExists`，无命中或多单歧义时静默降级为空而不报错）：命中时自动向步骤子进程注入 `EXDEVAI_BASE_COMMIT=<sha>`，并在非 `--full` 且单步配置了 `changed_cmd` 时将 `{{base_commit}}` 替换为该 SHA 执行增量命令（无活跃基线时自动回退执行 `cmd`，保证主干与 CI 无需维护两套 target）。
+- **跨 worktree 增量步骤指纹缓存（`inputs`）**：
+  - 缓存文件默认存于 `git rev-parse --git-common-dir` 下的 `<common-git-dir>/exdevai/verify-cache.json`（可通过 `EXDEVAI_VERIFY_CACHE_DIR` 覆盖目录）：位于 `.git/` 内不污染工作区或 `scope`，且主仓与全部 `git worktree` 天然共享同一份已绿账本。
+  - 候选文件集每次 `verify` 调用仅通过 `git ls-files -z --cached --others --exclude-standard` 采集一次（覆盖已跟踪文件与未被 `.gitignore` 忽略的新增未跟踪文件，自动排除 `target/`、`node_modules/` 等忽略产物）；对配置了 `inputs` 的步骤按 POSIX glob 过滤候选文件，联合平台 `GOOS/GOARCH`、`step.Dir`、target `env`/`prepend_path`、`inputs` 模式串以及全部命中文件的状态与内容 SHA-256（普通文件流式哈希、符号链接目标文本、已跟踪但在工作区被删文件记缺失标记）计算确定性指纹。
+  - **非对称完备性**：全量命令（`cmd` / `full_cmd`）通过后写入全量键 `fullKey`；增量命令（`changed_cmd`）通过后写入绑定该 `base_commit` 的增量键 `incKey`。非 `--full` 执行时，`cmd` 仅认 `fullKey`；`changed_cmd` 同时认 `fullKey` 或同基线的 `incKey`（主干全量跑绿后新拉出的 worktree 首跑即可 0ms 命中 `CACHED`，而增量通过绝不冒充主干全量通过）。任何非 0 退出码、超时或中断均不写入缓存；缓存文件读写通过内核文件锁 + 同目录临时文件原子改名并发保护、按最近更新时间自动裁剪上限（512 条），损坏或不可读时静默降级为未命中。
 - 传入 `-- <cmd> [args...]` 时：复用该 target 的全部资源保护，在 `--dir`（缺省为仓库根；未传 `--` 时使用 `--dir` 报 `exit 2`）直接以参数数组执行单条临时命令（不经 shell 二次拆词；全局 `--root` 与 `-h`/`--help` 在 `--` 处停止扫描，避免误吞子命令选项）。
 - 首行固定打印跨平台环境印章：`[env] os=<runtime.GOOS>/<runtime.GOARCH> git=<short-sha>`；若启用了任一资源保护项，次行打印 `[INFO] 资源保护: ...`（`env` 仅打印键名不回显值）。
 - 若配置了 `lock`：通过内核级文件锁（Unix `flock` / Windows `LockFileEx`，路径 `EXDEVAI_LOCKS_DIR` 或 `~/.exdevai/locks/<name>.lock`，进程崩溃由 OS 自动释放）跨会话排他排队，被占用时打印持锁者信息并可中断轮询等待；触发 `lock_timeout` 返回 **`124`**，被中断信号打断返回 **`1`**。
 - 依次执行每条 `step`（或 `--` 后的单条命令）：
   - 若配置了 `os` 且当前 `runtime.GOOS` 不命中（`macos` 归一化为 `darwin`）：打印 `==> [序号. cmd] SKIPPED (os=..., current=...)`，跳过目录校验与命令执行（不视为失败，保持步骤序号）；
-  - 否则打印 `==> [序号. cmd]`；
-  - 在 `dir`（空为仓库根）中执行命令（steps 模式 macOS/Linux 用 `sh -c`，Windows 用 `cmd /C` 或优先解析常规参数；按需注入 `env`、Unix 统一建独立进程组并按 `PRIO_PGRP` 降权、Windows 优先绑定 `KILL_ON_JOB_CLOSE` Job Object；统一直接继承 `os.Stdout` / `os.Stderr` 不缓冲）；
+  - 若未开启 `--full`、配置了 `inputs` 且指纹命中共享缓存：打印 `==> [序号. effective_cmd] CACHED (<耗时>)`，跳过命令执行（保持步骤序号）；
+  - 否则打印 `==> [序号. effective_cmd]`；
+  - 在 `dir`（空为仓库根）中执行命令（steps 模式 macOS/Linux 用 `sh -c`，Windows 用 `cmd /C` 或优先解析常规参数；按需注入 `env` / `EXDEVAI_BASE_COMMIT` / `EXDEVAI_VERIFY_FULL`、Unix 统一建独立进程组并按 `PRIO_PGRP` 降权、Windows 优先绑定 `KILL_ON_JOB_CLOSE` Job Object；统一直接继承 `os.Stdout` / `os.Stderr` 不缓冲）；
   - 若触发 `timeout`（单步优先于 target 默认）：强杀整棵子进程树（Unix 进程组 `SIGKILL` / Windows Job Object + `taskkill /T /F`）并回收后再释放锁，向 stderr 打印 `==> [序号] rc=timeout FAILED (Ns, limit=...)` 并以 **`124`** 退出；
   - 捕获 `SIGINT`/`SIGTERM`：立即强杀整棵子进程树并完成 `Wait` 回收后再释放资源锁（杜绝锁释放而孤儿编译仍在后台跑），向 stderr 打印 `==> [序号] rc=signal FAILED (Ns)` 并以 **`1`** 退出；
-  - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤。
+  - 记录耗时；若退出码非 0，立即向 stderr 打印 `==> [序号] rc=<真实码> FAILED (Ns)` 并以**相同退出码**退出（进程被信号终止时打印 `rc=signal` 并以 `1` 退出），不跑后续步骤；若退出码为 0 且配置了 `inputs`，将对应指纹写入共享缓存。
 - 诚实边界：`verify` 无法在驱动层硬切 GPU 算力百分比或控制内存 OOM，也无法接管绕过 `verify` 的裸命令或 IDE 后台语言服务器（如 `rust-analyzer`），这类宿主配置由 `SKILL.md` 指引 AI 结合 `knowledgebase` 提示用户按需设置。
 
 ### 5. `exdevai handoff <status|next|new|claim|doctor|abort|close|sync-base>`

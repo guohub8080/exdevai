@@ -605,13 +605,13 @@ func TestInitInvalidPresets(t *testing.T) {
 		spec string
 		want string
 	}{
-		"未知预设":  {"java", "未知预设"},
-		"大小写敏感": {"TS", "未知预设"},
-		"重复预设":  {"ts,ts", "重复指定预设"},
-		"尾部空项":  {"rust,", "含空项"},
-		"首部空项":  {",ts", "含空项"},
-		"纯空白":   {"   ", "含空项"},
-		"混合含未知":    {"rust,cpp", "未知预设"},
+		"未知预设":        {"java", "未知预设"},
+		"大小写敏感":       {"TS", "未知预设"},
+		"重复预设":        {"ts,ts", "重复指定预设"},
+		"尾部空项":        {"rust,", "含空项"},
+		"首部空项":        {",ts", "含空项"},
+		"纯空白":         {"   ", "含空项"},
+		"混合含未知":       {"rust,cpp", "未知预设"},
 		"ts与ts-pkg重叠": {"ts,ts-pkg", "已包含 ts"},
 	}
 	for name, tc := range cases {
@@ -635,13 +635,13 @@ func TestSyncNeverTouchesProjectOwnedFiles(t *testing.T) {
 	const customAgents = "# 项目定制宪法\n"
 	const customSpec = "# 项目定制规格\n"
 	for rel, content := range map[string]string{
-		"exdevai.toml":          customTOML,
-		AgentsFile:              customAgents,
-		SpecRel:                 customSpec,
-		SkillRel:                "# 旧版 Skill\n",
-		".githooks/pre-commit":  "#!/bin/sh\n# old\n",
-		"handoffs/TEMPLATE.md":  "old template\n",
-		"handoffs/README.md":    "old readme\n",
+		"exdevai.toml":         customTOML,
+		AgentsFile:             customAgents,
+		SpecRel:                customSpec,
+		SkillRel:               "# 旧版 Skill\n",
+		".githooks/pre-commit": "#!/bin/sh\n# old\n",
+		"handoffs/TEMPLATE.md": "old template\n",
+		"handoffs/README.md":   "old readme\n",
 	} {
 		if err := os.WriteFile(filepath.Join(repo.Root, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
@@ -722,5 +722,78 @@ func TestInitSelectiveForcePreservesExistingTOML(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(SkillRel))); !bytes.Equal(b, SkillMD()) {
 		t.Error("SKILL.md 应已被覆盖刷新")
+	}
+}
+
+func TestPresetsIncrementalVerifyConfig(t *testing.T) {
+	// 1) 默认内置 exdevai.toml 的 [verify.go]
+	defCfg, err := config.Parse(TOML())
+	if err != nil {
+		t.Fatalf("默认 TOML() 解析失败: %v", err)
+	}
+	defGo, ok := defCfg.Target("go")
+	if !ok || len(defGo.Steps) != 2 {
+		t.Fatalf("默认 [verify.go] steps 不符: %+v", defGo)
+	}
+	if defGo.Steps[0].Cmd != "go vet ./..." || len(defGo.Steps[0].Inputs) == 0 {
+		t.Errorf("默认 [verify.go] step 1 缺少 inputs: %+v", defGo.Steps[0])
+	}
+	if defGo.Steps[1].Cmd != "go test ./..." || defGo.Steps[1].FullCmd != "go test -count=1 ./..." || len(defGo.Steps[1].Inputs) == 0 {
+		t.Errorf("默认 [verify.go] step 2 不符: %+v", defGo.Steps[1])
+	}
+
+	// 2) 全部语言预设生成的 TOML 均可被 config.Parse 解析且各语言默认步骤自带非空 Inputs
+	cases := []struct {
+		preset string
+		target string
+	}{
+		{PresetGo, "go"},
+		{PresetRust, "rust"},
+		{PresetPy, "py"},
+		{PresetTS, "ts"},
+		{PresetTSPkg, "ts"},
+	}
+	for _, tc := range cases {
+		raw, err := TOMLForPreset(tc.preset)
+		if err != nil {
+			t.Fatalf("TOMLForPreset(%q) 失败: %v", tc.preset, err)
+		}
+		cfg, err := config.Parse(raw)
+		if err != nil {
+			t.Fatalf("preset %q 生成的 TOML 解析失败: %v\n%s", tc.preset, err, raw)
+		}
+		tgt, ok := cfg.Target(tc.target)
+		if !ok || len(tgt.Steps) == 0 {
+			t.Fatalf("preset %q 缺少 [verify.%s] 步骤", tc.preset, tc.target)
+		}
+		for i, st := range tgt.Steps {
+			if len(st.Inputs) == 0 {
+				t.Errorf("preset %q [verify.%s] step %d (%s) 缺少非空 inputs", tc.preset, tc.target, i+1, st.Cmd)
+			}
+		}
+		switch tc.preset {
+		case PresetGo:
+			if tgt.Steps[1].Cmd != "go test ./..." || tgt.Steps[1].FullCmd != "go test -count=1 ./..." {
+				t.Errorf("go preset step 2 应含 full_cmd: %+v", tgt.Steps[1])
+			}
+		case PresetRust:
+			if !strings.Contains(string(raw), "cargo nextest run") {
+				t.Errorf("rust preset 应含 cargo-nextest 提示:\n%s", raw)
+			}
+		case PresetTS, PresetTSPkg:
+			if !strings.Contains(string(raw), "npx vitest run --changed {{base_commit}} --passWithNoTests") {
+				t.Errorf("%s preset 应含可取消注释的 Vitest 增量步骤模板:\n%s", tc.preset, raw)
+			}
+			// 取消 Vitest 注释行后也必须合法可解析
+			uncommented := strings.Replace(string(raw), `  # { cmd = "npx vitest run"`, `  { cmd = "npx vitest run"`, 1)
+			ucfg, err := config.Parse([]byte(uncommented))
+			if err != nil {
+				t.Fatalf("%s 取消 Vitest 注释后解析失败: %v\n%s", tc.preset, err, uncommented)
+			}
+			utgt, _ := ucfg.Target("ts")
+			if len(utgt.Steps) != 3 || !strings.Contains(utgt.Steps[2].ChangedCmd, "{{base_commit}}") || len(utgt.Steps[2].Inputs) == 0 {
+				t.Errorf("%s 取消注释后的 Vitest 步骤不符: %+v", tc.preset, utgt.Steps)
+			}
+		}
 	}
 }

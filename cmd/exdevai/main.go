@@ -26,7 +26,7 @@ import (
 )
 
 // Version 是当前二进制的版本号。
-const Version = "0.5.5"
+const Version = "0.5.6"
 
 const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
 
@@ -47,8 +47,9 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
         勾选 guards.rules 后追加第 6 项内置局部硬约束（--all-hits 输出全部命中不截断）
   scope [ticket-path] [--commits sha1,sha2]
         校验改动集合（base..HEAD ∪ 工作区）是否全部落在工单 writable_paths 内
-  verify <target> [--dir <subdir>] [-- <cmd> [args...]]
-        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码（自动叠加未入库的 dev_temp/exdevai.local.toml 本机环境覆盖）；
+  verify <target> [--full] [--dir <subdir>] [-- <cmd> [args...]]
+        执行 exdevai.toml 中 [verify.<target>] 的门禁步骤，原样透传退出码（自动叠加未入库的 dev_temp/exdevai.local.toml 本机环境覆盖、跨 worktree 步骤 inputs 指纹缓存与活跃工单 base_commit 增量命令 changed_cmd）；
+        传入 --full（或 EXDEVAI_VERIFY_FULL=1）强制全量执行（跳过缓存读取、忽略 changed_cmd、优先执行 full_cmd 并在通过后刷新缓存）；
         传入 -- <cmd...> 时借用该目标的 lock / lock_timeout / low_priority / timeout / prepend_path / env 执行单条临时命令
   handoff status [--stale <dur>] [--json] | next [--json] | new <id> [--owner <name>] [--platforms a,b] [--write <glob,...>] [--depends a,b] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | doctor [--stale <dur>] [--json] | abort (<id-or-path> | --orphans) [--delete-branch] [--force] [--dry-run] | close <id-or-path> [--refresh-dependents] [--unlock-dependents] | sync-base [<id-or-path> | --all]
         工单状态机与并行协调：实时状态 / 可并行就绪集 / 签发 / 认领（按 worktree 绑定 git-dir/exdevai_ticket） / 烂尾体检（doctor） / 安全回收（abort） / 归档解锁 / 刷新 base_commit
@@ -86,6 +87,10 @@ const usageText = `exdevai —— 跨平台多 AI 工程协作与治理 CLI
   EXDEVAI_PROXY=<url|direct|env>
                                独立控制 exdevai 升级请求的代理（http/https/socks5/socks5h 地址，direct/none 强制直连，env 跟随系统代理）
   EXDEVAI_LOCKS_DIR=<dir>      verify 跨进程资源锁目录（默认 ~/.exdevai/locks）
+  EXDEVAI_VERIFY_FULL=1        verify 强制全量模式（等价于 --full：跳过缓存读取、忽略 changed_cmd、优先执行 full_cmd）
+  EXDEVAI_BASE_COMMIT=<sha>    verify 显式覆盖增量命令 changed_cmd 的 {{base_commit}} 基线提交（高于活跃工单自动解析）
+  EXDEVAI_VERIFY_CACHE_DIR=<dir>
+                               verify 跨 worktree 步骤指纹缓存目录（默认 <git-common-dir>/exdevai）
 `
 
 var commandUsage = map[string]string{
@@ -93,7 +98,7 @@ var commandUsage = map[string]string{
 	"sync":    "用法: exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]",
 	"check":   "用法: exdevai check [--no-strict-size] [--all-hits]",
 	"scope":   "用法: exdevai scope [ticket-path] [--commits sha1,sha2]",
-	"verify":  "用法: exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]（可用 targets 见 exdevai.toml 的 [verify.<target>]）",
+	"verify":  "用法: exdevai verify <target> [--full] [--dir <subdir>] [-- <cmd> [args...]]（--full 或 EXDEVAI_VERIFY_FULL=1 强制全量；可用 targets 见 exdevai.toml 的 [verify.<target>]）",
 	"handoff": "用法: exdevai handoff status [--stale <dur>] [--json] | next [--json] | new <id> [--owner <name>] [--platforms any|macos,windows] [--write <glob,...>] [--depends <id1,id2>] | claim <id-or-path> [--owner <name>] [--worktree [<dir>]] [--branch <name>] [--commit] | doctor [--stale <dur>] [--json] | abort (<id-or-path> | --orphans) [--delete-branch] [--force] [--dry-run] | close <id-or-path> [--refresh-dependents] [--unlock-dependents] | sync-base [<id-or-path> | --all]",
 	"hook":    "用法: exdevai hook <pre-commit|pre-push|agent-guard>",
 	"knowledgebase": "用法: exdevai knowledgebase index [--inbox] [--local-only] | search <keyword...> [--local-only] | show [--inbox] [--local-only] <id...> | " +
@@ -578,7 +583,7 @@ func (c *cli) cmdVerify(args []string) int {
 			break
 		}
 	}
-	values, positional, err := parseOptions(commandUsage["verify"], before, []option{{name: "dir"}})
+	values, positional, err := parseOptions(commandUsage["verify"], before, []option{{name: "dir"}, {name: "full", boolean: true}})
 	if err != nil {
 		return cliError(c.stderr, err)
 	}
@@ -599,7 +604,10 @@ func (c *cli) cmdVerify(args []string) int {
 	if hasSep {
 		code, err = verify.RunExec(c.root, cfg, positional[0], values["dir"], execArgs, c.stdout, c.stderr)
 	} else {
-		code, err = verify.Run(c.root, cfg, positional[0], c.stdout, c.stderr)
+		code, err = verify.RunWithOptions(c.root, cfg, positional[0], verify.Options{
+			Full:      flagOn(values, "full"),
+			EnvTicket: c.envTicket,
+		}, c.stdout, c.stderr)
 	}
 	if err != nil {
 		return cliError(c.stderr, err)

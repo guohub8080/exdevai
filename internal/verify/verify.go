@@ -20,19 +20,31 @@ import (
 
 	"github.com/guohub8080/exdevai/internal/config"
 	"github.com/guohub8080/exdevai/internal/gitutil"
+	"github.com/guohub8080/exdevai/internal/governance"
 )
 
 // TimeoutExitCode 是步骤超时或等锁超时被终止时的退出码（对齐 POSIX timeout(1) 约定）。
 const TimeoutExitCode = 124
+
+// Options 控制 verify.RunWithOptions 的全量模式与工单基线解析行为。
+type Options struct {
+	Full      bool   // 强制全量模式（跳过缓存读取、忽略 changed_cmd、优先执行 full_cmd）
+	EnvTicket string // EXDEVAI_TICKET 环境变量（用于解析活跃工单的 base_commit）
+}
 
 // Run 执行 [verify.<target>] 的全部步骤。
 //
 // 返回 (退出码, error)：error 非空表示用法/环境错误（调用方映射为 exit 2）；
 // 否则退出码为 0，或首个失败步骤的真实退出码（超时返回 TimeoutExitCode=124，中断返回 1；后续步骤不再执行）。
 func Run(root string, cfg *config.Config, target string, out, errW io.Writer) (int, error) {
+	return RunWithOptions(root, cfg, target, Options{}, out, errW)
+}
+
+// RunWithOptions 按指定选项执行 [verify.<target>] 的全部步骤（支持 --full 全量切换、活跃工单 base_commit 增量命令与跨 worktree 输入指纹缓存）。
+func RunWithOptions(root string, cfg *config.Config, target string, opts Options, out, errW io.Writer) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), verifySignals()...)
 	defer stop()
-	return runWithContext(ctx, root, cfg, target, runtime.GOOS, nil, out, errW)
+	return runWithContextOpts(ctx, root, cfg, target, runtime.GOOS, opts, nil, out, errW)
 }
 
 // RunExec 复用 [verify.<target>] 的资源保护（lock / lock_timeout / low_priority / timeout / env），
@@ -44,16 +56,20 @@ func RunExec(root string, cfg *config.Config, target, dir string, argv []string,
 	ctx, stop := signal.NotifyContext(context.Background(), verifySignals()...)
 	defer stop()
 	step := execStep{label: formatArgv(argv), argv: append([]string(nil), argv...), dir: dir}
-	return runWithContext(ctx, root, cfg, target, runtime.GOOS, []execStep{step}, out, errW)
+	return runWithContextOpts(ctx, root, cfg, target, runtime.GOOS, Options{}, []execStep{step}, out, errW)
 }
 
 type execStep struct {
-	label   string
-	cmdLine string
-	argv    []string
-	dir     string
-	os      []string
-	timeout time.Duration
+	label         string
+	cmdLine       string
+	fullRefCmd    string
+	fullCmd       string
+	isIncremental bool
+	inputs        []string
+	argv          []string
+	dir           string
+	os            []string
+	timeout       time.Duration
 }
 
 func (s execStep) matchesOS(goos string) bool {
@@ -63,10 +79,48 @@ func (s execStep) matchesOS(goos string) bool {
 func runWithOS(root string, cfg *config.Config, target, goos string, out, errW io.Writer) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), verifySignals()...)
 	defer stop()
-	return runWithContext(ctx, root, cfg, target, goos, nil, out, errW)
+	return runWithContextOpts(ctx, root, cfg, target, goos, Options{}, nil, out, errW)
 }
 
 func runWithContext(ctx context.Context, root string, cfg *config.Config, target, goos string, override []execStep, out, errW io.Writer) (int, error) {
+	return runWithContextOpts(ctx, root, cfg, target, goos, Options{}, override, out, errW)
+}
+
+func isTruthyEnv(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "1" || strings.EqualFold(s, "true")
+}
+
+func hasEnvKey(env map[string]string, name string) bool {
+	if len(env) == 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		for k := range env {
+			if strings.EqualFold(k, name) {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := env[name]
+	return ok
+}
+
+func resolveBaseCommit(root string, targetEnv map[string]string, envTicket string) string {
+	for _, cand := range []string{targetEnv["EXDEVAI_BASE_COMMIT"], os.Getenv("EXDEVAI_BASE_COMMIT")} {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || !gitutil.IsValidSHA(cand) {
+			continue
+		}
+		if ok, err := gitutil.CommitExists(root, cand); err == nil && ok {
+			return cand
+		}
+	}
+	return governance.ResolveVerifyBaseCommit(root, envTicket)
+}
+
+func runWithContextOpts(ctx context.Context, root string, cfg *config.Config, target, goos string, opts Options, override []execStep, out, errW io.Writer) (int, error) {
 	t, ok := cfg.Target(target)
 	if !ok {
 		names := cfg.TargetNames()
@@ -94,24 +148,120 @@ func runWithContext(ctx context.Context, root string, cfg *config.Config, target
 		}
 		defer unlock()
 	}
+
+	full := opts.Full || isTruthyEnv(os.Getenv("EXDEVAI_VERIFY_FULL")) || isTruthyEnv(t.Env["EXDEVAI_VERIFY_FULL"])
+	baseCommit := resolveBaseCommit(root, t.Env, opts.EnvTicket)
+
+	var extraEnv map[string]string
+	var extraOrder []string
+	addExtraEnv := func(k, v string) {
+		if hasEnvKey(t.Env, k) {
+			return
+		}
+		if extraEnv == nil {
+			extraEnv = make(map[string]string, 2)
+		}
+		extraEnv[k] = v
+		extraOrder = append(extraOrder, k)
+	}
+	if baseCommit != "" {
+		addExtraEnv("EXDEVAI_BASE_COMMIT", baseCommit)
+	}
+	if full {
+		addExtraEnv("EXDEVAI_VERIFY_FULL", "1")
+	}
+
 	steps := override
 	if steps == nil {
 		steps = make([]execStep, len(t.Steps))
 		for i, st := range t.Steps {
-			steps[i] = execStep{label: st.Cmd, cmdLine: st.Cmd, dir: st.Dir, os: st.OS, timeout: st.Timeout}
+			effectiveCmd := st.Cmd
+			isIncremental := false
+			if full {
+				if st.FullCmd != "" {
+					effectiveCmd = st.FullCmd
+				}
+			} else if st.ChangedCmd != "" && baseCommit != "" {
+				effectiveCmd = strings.ReplaceAll(st.ChangedCmd, config.BaseCommitPlaceholder, baseCommit)
+				isIncremental = true
+			}
+			steps[i] = execStep{
+				label:         effectiveCmd,
+				cmdLine:       effectiveCmd,
+				fullRefCmd:    st.Cmd,
+				fullCmd:       st.FullCmd,
+				isIncremental: isIncremental,
+				inputs:        st.Inputs,
+				dir:           st.Dir,
+				os:            st.OS,
+				timeout:       st.Timeout,
+			}
 		}
 	}
+
+	var (
+		cache           *verifyCache
+		cacheInited     bool
+		candidates      []string
+		candidatesReady bool
+		candidatesErr   error
+	)
+	getCache := func() *verifyCache {
+		if !cacheInited {
+			cacheInited = true
+			cache = openVerifyCache(root)
+		}
+		return cache
+	}
+	getCandidates := func() ([]string, error) {
+		if !candidatesReady {
+			candidatesReady = true
+			candidates, candidatesErr = gitutil.CandidateInputFiles(root)
+		}
+		return candidates, candidatesErr
+	}
+
 	for i, step := range steps {
 		if !step.matchesOS(goos) {
 			fmt.Fprintf(out, "==> [%d. %s] SKIPPED (os=%s, current=%s)\n", i+1, step.label, strings.Join(step.os, ","), goos)
 			continue
+		}
+		var (
+			inputsDigest string
+			fullKey      string
+			incKey       string
+		)
+		if len(step.inputs) > 0 {
+			checkStart := time.Now()
+			if cands, cerr := getCandidates(); cerr == nil {
+				if digest, derr := computeInputsDigest(root, goos, step.dir, step.inputs, t, cands); derr == nil {
+					inputsDigest = digest
+					fullKey = buildFullCacheKey(step.fullRefCmd, inputsDigest)
+					if step.isIncremental {
+						incKey = buildIncCacheKey(step.cmdLine, baseCommit, inputsDigest)
+					}
+					if !full {
+						c := getCache()
+						var hit bool
+						if step.isIncremental {
+							hit = c.hasAny(fullKey, incKey)
+						} else {
+							hit = c.hasAny(fullKey)
+						}
+						if hit {
+							fmt.Fprintf(out, "==> [%d. %s] CACHED (%s)\n", i+1, step.label, formatDuration(time.Since(checkStart)))
+							continue
+						}
+					}
+				}
+			}
 		}
 		limit := step.timeout
 		if limit <= 0 {
 			limit = t.Timeout
 		}
 		fmt.Fprintf(out, "==> [%d. %s]\n", i+1, step.label)
-		res, err := runStep(ctx, step, root, t, limit, out)
+		res, err := runStep(ctx, step, root, t, extraEnv, extraOrder, limit, out)
 		if err != nil {
 			return 2, fmt.Errorf("步骤 %d 无法启动: %w", i+1, err)
 		}
@@ -122,6 +272,18 @@ func runWithContext(ctx context.Context, root string, cfg *config.Config, target
 				fmt.Fprintf(errW, "==> [%d] rc=%s FAILED (%s)\n", i+1, res.rcLabel(), formatDuration(res.elapsed))
 			}
 			return res.code, nil
+		}
+		if len(step.inputs) > 0 && inputsDigest != "" {
+			c := getCache()
+			if step.isIncremental {
+				c.put(target, step.cmdLine, incKey)
+			} else {
+				keys := []string{fullKey}
+				if full && step.fullCmd != "" && step.fullCmd != step.fullRefCmd {
+					keys = append(keys, buildFullCacheKey(step.fullCmd, inputsDigest))
+				}
+				c.put(target, step.cmdLine, keys...)
+			}
 		}
 		fmt.Fprintf(out, "==> [%d] OK (%s)\n", i+1, formatDuration(res.elapsed))
 	}
@@ -199,7 +361,7 @@ func (r stepResult) rcLabel() string {
 
 // runStep 执行一条步骤并计时；仅当进程无法启动（环境错误）时返回 error。
 // 无论超时还是收到中断信号，都会先终止整棵子进程树并完成 Wait 回收再返回，确保锁释放时无孤儿残留。
-func runStep(ctx context.Context, step execStep, root string, target config.VerifyTarget, limit time.Duration, out io.Writer) (stepResult, error) {
+func runStep(ctx context.Context, step execStep, root string, target config.VerifyTarget, extraEnv map[string]string, extraOrder []string, limit time.Duration, out io.Writer) (stepResult, error) {
 	start := time.Now()
 	if ctx.Err() != nil {
 		return stepResult{code: 1, elapsed: time.Since(start), signal: true}, nil
@@ -220,8 +382,11 @@ func runStep(ctx context.Context, step execStep, root string, target config.Veri
 		cmd = buildCommandWithDirs(step.cmdLine, prependDirs)
 	}
 	cmd.Dir = dir
-	if len(target.EnvOrder) > 0 || len(prependDirs) > 0 {
+	if len(target.EnvOrder) > 0 || len(extraOrder) > 0 || len(prependDirs) > 0 {
 		env := os.Environ()
+		if len(extraOrder) > 0 {
+			env = mergeEnv(env, extraEnv, extraOrder)
+		}
 		if len(target.EnvOrder) > 0 {
 			env = mergeEnv(env, target.Env, target.EnvOrder)
 		}

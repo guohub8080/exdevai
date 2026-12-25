@@ -445,3 +445,80 @@ func TestDiffAddedLines(t *testing.T) {
 		t.Errorf("WorktreeAddedLines 不符:\n got: %+v\nwant: %+v", wtGot, wantWT)
 	}
 }
+
+func TestGitCommonDirWorktree(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, "a.txt", "a\n")
+	repo.Commit(t, "init", "a.txt")
+
+	wt := filepath.Join(t.TempDir(), "wt-common")
+	repo.Git(t, "worktree", "add", "-q", "-b", "feat/common", wt)
+
+	mainGitDir, err := GitDir(repo.Root)
+	if err != nil {
+		t.Fatalf("主仓 GitDir 失败: %v", err)
+	}
+	mainCommon, err := GitCommonDir(repo.Root)
+	if err != nil {
+		t.Fatalf("主仓 GitCommonDir 失败: %v", err)
+	}
+	wtGitDir, err := GitDir(wt)
+	if err != nil {
+		t.Fatalf("worktree GitDir 失败: %v", err)
+	}
+	wtCommon, err := GitCommonDir(wt)
+	if err != nil {
+		t.Fatalf("worktree GitCommonDir 失败: %v", err)
+	}
+	if !SamePath(mainCommon, mainGitDir) {
+		t.Errorf("主仓 GitCommonDir 应与主仓 GitDir 相同: common=%q gitDir=%q", mainCommon, mainGitDir)
+	}
+	if !SamePath(mainCommon, wtCommon) {
+		t.Errorf("主仓与 worktree 的 GitCommonDir 应指向同一公共目录: main=%q wt=%q", mainCommon, wtCommon)
+	}
+	if SamePath(wtGitDir, wtCommon) {
+		t.Errorf("worktree 的私有 GitDir 不应等于公共 GitCommonDir: gitDir=%q common=%q", wtGitDir, wtCommon)
+	}
+	if _, err := GitCommonDir(t.TempDir()); err == nil {
+		t.Error("非 Git 目录调用 GitCommonDir 应报错")
+	}
+}
+
+func TestCandidateInputFiles(t *testing.T) {
+	repo := gitutiltest.NewRepo(t)
+	repo.Write(t, ".gitignore", "dev_temp/\ntarget/\nnode_modules/\n*.log\n")
+	repo.Write(t, "src/b.go", "package src\n")
+	repo.Write(t, "src/deleted.go", "package src\n")
+	repo.Write(t, "a.go", "package main\n")
+	repo.Commit(t, "init", ".gitignore", "src/b.go", "src/deleted.go", "a.go")
+
+	// 未被忽略的新增未跟踪文件
+	repo.Write(t, "src/new_untracked.go", "package src\n")
+	// 被 .gitignore 忽略的目录与文件
+	repo.Write(t, "dev_temp/cache.txt", "ignored\n")
+	repo.Write(t, "target/debug/app", "ignored\n")
+	repo.Write(t, "node_modules/pkg/index.js", "ignored\n")
+	repo.Write(t, "run.log", "ignored\n")
+	// 已跟踪但在工作区被删除的文件（仍在 git index 中，应由 CandidateInputFiles 返回以便指纹检测缺失）
+	if err := os.Remove(filepath.Join(repo.Root, "src", "deleted.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := CandidateInputFiles(repo.Root)
+	if err != nil {
+		t.Fatalf("CandidateInputFiles 失败: %v", err)
+	}
+	want := []string{
+		".gitignore",
+		"a.go",
+		"src/b.go",
+		"src/deleted.go",
+		"src/new_untracked.go",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("CandidateInputFiles = %q, 期望 %q", got, want)
+	}
+	if _, err := CandidateInputFiles(t.TempDir()); err == nil {
+		t.Error("非 Git 目录调用 CandidateInputFiles 应报错")
+	}
+}

@@ -69,7 +69,7 @@ exdevai handoff new core-001-login --owner go-worker --write "src/**,cmd/**"
 | `exdevai sync [--hooks] [--activate-hooks] [--skill] [--template] [--all]` | 升级 `exdevai` 后安全刷新仓库内托管脚手架（`.githooks/*`、项目级 Skill、`handoffs` 模板），**绝不改动** `exdevai.toml` / `AGENTS.md` / `spec/`；省略目标标志时自动刷新已存在的托管文件 |
 | `exdevai check [--no-strict-size] [--all-hits]` | 5 项机械检查：工单格式与状态、`READY_FOR_REVIEW` 交付验收矩阵（含 `any` 平台、ORDER 未勾选任务项与真实 Git commit 校验）、活跃工单写锁不相交、`AGENTS.md` 行数与 LF 字节上限、`dev_temp/` 守卫；勾选 `guards.rules` 后追加第 6 项内置局部硬约束（`--all-hits` 输出全部命中不截断） |
 | `exdevai scope [ticket] [--commits sha1,sha2]` | 校验改动集合（`base_commit..HEAD` ∪ 工作区，或指定提交）是否全部落在工单写锁内；目标工单解析优先级：显式参数 > `EXDEVAI_TICKET` > 当前 `git-dir/exdevai_ticket` 绑定 > 唯一 `IN_PROGRESS` 工单（默认模式下自动忽略来自历史提交的其他工单文件，避免批次发单基线误报） |
-| `exdevai verify <target> [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（自动叠加未入库的 `dev_temp/exdevai.local.toml` 本机 `prepend_path`/`env` 等覆盖；或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
+| `exdevai verify <target> [--full] [--dir <subdir>] [-- <cmd> [args...]]` | 执行 `exdevai.toml` 中 `[verify.<target>]` 的步骤（自动叠加未入库的 `dev_temp/exdevai.local.toml` 本机 `prepend_path`/`env` 等覆盖；或 `--` 后单条临时命令借用该目标的资源保护）：首行打印 `[env]` 印章，支持 `dir` / `os` 过滤、跨 worktree 步骤输入指纹缓存（`inputs` 写入 `<git-common-dir>/exdevai/verify-cache.json`，非对称 `fullKey`/`incKey` 完备性）、活跃工单 `base_commit` 增量命令切换（`changed_cmd` + `{{base_commit}}`，自动注入 `EXDEVAI_BASE_COMMIT`）、`--full`（或 `EXDEVAI_VERIFY_FULL=1` 跳过缓存、优先执行 `full_cmd` 并刷新缓存）与可选资源保护（`lock`、`lock_timeout`、`low_priority`、`timeout`、`prepend_path`、`env`），中断/超时先回收子进程树再释放锁，原样透传输出与真实退出码（超时返回 `124`） |
 | `exdevai handoff status [--stale <dur>] [--json] \| next [--json] \| new <id> [...] \| claim <id-or-path> [...] \| doctor [--stale <dur>] [--json] \| abort (<id> \| --orphans) [--delete-branch] [--force] [--dry-run] \| close <id> [--refresh-dependents] [--unlock-dependents] \| sync-base [<id> \| --all]` | 工单状态机与并行协调：`status` 实时查看依赖就绪度/关联 worktree/僵死告警（支持 `--json`）；`next` 计算当前可无冲突并行派发的最大就绪集；`new`/`claim` 签发与 worktree 绑定；`doctor` 体检僵死跑路（`STALE`）、假交卷、新增 diff 未实现占位（`STUB_IN_DIFF`）与孤儿 worktree/分支（异常返回 `1`）；`abort` 安全止损回收（脏工作区或未合入分支默认拦截 `exit 1`，加 `--force` 强清）；`close` 归档解绑并支持 `--unlock-dependents` 自动解锁依赖已清零且写锁无冲突的下游 `DRAFT` 工单 |
 | `exdevai hook pre-commit \| pre-push \| agent-guard` | 硬拦截钩子，供 Git Hooks 与 Agent `PreToolUse` 调用 |
 | `exdevai rules list` | 表格打印全部内置局部硬约束（`name \| description`） |
@@ -160,5 +160,8 @@ exdevai knowledgebase publish [--inbox] [--dry-run] [--pr] [--repo owner/name] <
 - `EXDEVAI_NO_AUTO_UPGRADE=1`：禁用常规命令的 6 小时冷却期自动版本检查与无感自升级。
 - `EXDEVAI_PROXY=<url|direct|env>`：独立控制 `exdevai` 升级请求的代理策略（支持 `http://`、`https://`、`socks5://`、`socks5h://` 代理地址，`direct`/`none`/`off`/`0` 强制直连，或 `env`/`auto` 跟随系统代理；`--no-proxy` / `--proxy` 优先级高于环境变量）。
 - `EXDEVAI_LOCKS_DIR=<dir>`：`verify` 跨进程资源锁目录（默认 `~/.exdevai/locks`）。
+- `EXDEVAI_VERIFY_FULL=1`：`verify` 强制全量模式（等价于 `--full`：跳过步骤输入指纹缓存读取、忽略 `changed_cmd`、优先执行 `full_cmd` 并在通过后刷新共享缓存）。
+- `EXDEVAI_BASE_COMMIT=<sha>`：`verify` 显式覆盖增量命令 `changed_cmd` 的 `{{base_commit}}` 基线提交（优先级高于活跃工单自动解析）。
+- `EXDEVAI_VERIFY_CACHE_DIR=<dir>`：`verify` 跨 worktree 步骤输入指纹缓存目录（默认 `<git-common-dir>/exdevai`）。
 
 全局参数 `--root <dir>` 可显式指定仓库根（默认沿当前目录向上查找最近的 `.git`，兼容 git worktree）。
